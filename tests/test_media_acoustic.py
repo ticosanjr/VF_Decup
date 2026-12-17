@@ -4,6 +4,7 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -70,7 +71,7 @@ def test_noise_floor_estimators_clamp_and_handle_silence() -> None:
 
 
 def test_expand_word_acoustic_bounds_preserves_weak_fricative_on_right_edge() -> None:
-    word = _word(4800, 9600)
+    word = _word(4800, 9600, text="dados")
     rms = np.full(50, -60.0, dtype=np.float64)
     hf = np.full(50, -75.0, dtype=np.float64)
     rms[10:20] = -20.0
@@ -78,11 +79,13 @@ def test_expand_word_acoustic_bounds_preserves_weak_fricative_on_right_edge() ->
     # above the fricative floor margin (+9 dB).
     rms[20:25] = -58.0
     hf[20:25] = -55.0
+    vad = np.full(50, 0.05, dtype=np.float64)
 
     expanded = acoustic.expand_word_acoustic_bounds(
         [word],
         rms,
         hf,
+        vad_probs_10ms=vad,
         noise_floor_db=-60.0,
         hf_noise_floor_db=-70.0,
         media_samples=48000,
@@ -93,6 +96,100 @@ def test_expand_word_acoustic_bounds_preserves_weak_fricative_on_right_edge() ->
     assert expanded[0].acoustic_start_sample == word.acoustic_start_sample
     assert expanded[0].acoustic_end_sample == word.acoustic_end_sample
     assert expanded[0] is not word
+
+
+def test_expand_word_acoustic_bounds_blocks_left_breath_and_never_uses_hf_left() -> None:
+    word = _word(4800, 9600, text="casa")
+    rms = np.full(60, -60.0, dtype=np.float64)
+    hf = np.full(60, -75.0, dtype=np.float64)
+    rms[10:20] = -20.0
+    # Left-side inspiration: broadband active + 4 kHz energy, but VAD low.
+    rms[5:10] = -30.0
+    hf[5:10] = -40.0
+    breath_vad = np.full(60, 0.05, dtype=np.float64)
+    breath_vad[10:20] = 0.95
+
+    expanded = acoustic.expand_word_acoustic_bounds(
+        [word],
+        rms,
+        hf,
+        vad_probs_10ms=breath_vad,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded[0].phonetic_start_sample == 4800
+
+    # Even with high VAD, left expansion must never follow hf_rms alone.
+    hf_only_rms = np.full(60, -60.0, dtype=np.float64)
+    hf_only_rms[10:20] = -20.0
+    high_vad = np.full(60, 0.95, dtype=np.float64)
+    expanded_hf_only = acoustic.expand_word_acoustic_bounds(
+        [word],
+        hf_only_rms,
+        hf,
+        vad_probs_10ms=high_vad,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded_hf_only[0].phonetic_start_sample == 4800
+
+    # Active broadband speech audio before the word may expand the left edge
+    # when VAD confirms speech.
+    voiced_rms = np.full(60, -60.0, dtype=np.float64)
+    voiced_rms[8:20] = -20.0
+    expanded_voiced = acoustic.expand_word_acoustic_bounds(
+        [word],
+        voiced_rms,
+        hf,
+        vad_probs_10ms=high_vad,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded_voiced[0].phonetic_start_sample == 8 * acoustic.BIN_SAMPLES_48K
+
+
+def test_expand_word_acoustic_bounds_non_fricative_word_ignores_hf_tail() -> None:
+    word = _word(4800, 9600, text="casa")
+    rms = np.full(50, -60.0, dtype=np.float64)
+    hf = np.full(50, -75.0, dtype=np.float64)
+    rms[10:20] = -20.0
+    rms[20:25] = -65.0
+    hf[20:25] = -55.0
+    vad = np.full(50, 0.05, dtype=np.float64)
+
+    expanded = acoustic.expand_word_acoustic_bounds(
+        [word],
+        rms,
+        hf,
+        vad_probs_10ms=vad,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded[0].phonetic_end_sample == 9600
+
+
+def test_expand_word_acoustic_bounds_zero_gap_preserves_acoustic_invariants() -> None:
+    first = _word(4800, 9600, word_id=0, text="dados")
+    second = _word(9600, 14400, word_id=1, index_in_clip=1, text="casa")
+    rms = np.full(80, -10.0, dtype=np.float64)
+    hf = np.full(80, -40.0, dtype=np.float64)
+
+    expanded = acoustic.expand_word_acoustic_bounds(
+        [first, second],
+        rms,
+        hf,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded[0].phonetic_end_sample == expanded[1].phonetic_start_sample == 9600
+    for word in expanded:
+        assert word.acoustic_start_sample < word.acoustic_end_sample
+    assert expanded[0].acoustic_end_sample <= expanded[1].acoustic_start_sample
 
 
 def test_expand_word_acoustic_bounds_respects_neighbor_and_limits() -> None:
@@ -187,46 +284,165 @@ def test_snap_coarticulation_cut_picks_lowest_energy_bin() -> None:
         )
 
 
+def test_measure_k_weighted_lufs_16k_reference_tone_and_highpass() -> None:
+    sample_rate = media.ANALYSIS_SAMPLE_RATE
+    timestamps = np.arange(sample_rate * 3, dtype=np.float64) / sample_rate
+    tone_1k = 0.1 * np.sqrt(2.0) * np.sin(
+        2.0 * np.pi * 1000.0 * timestamps
+    )
+    lufs_1k = media.measure_k_weighted_lufs_16k(tone_1k)
+    assert lufs_1k == pytest.approx(-20.7, abs=1.0)
+    assert np.isfinite(lufs_1k)
+
+    tone_30 = 0.1 * np.sqrt(2.0) * np.sin(
+        2.0 * np.pi * 30.0 * timestamps
+    )
+    lufs_30 = media.measure_k_weighted_lufs_16k(tone_30)
+    assert lufs_30 <= lufs_1k - 6.0
+    assert lufs_30 == pytest.approx(lufs_1k - 9.0, abs=2.0)
+
+    assert (
+        media.measure_k_weighted_lufs_16k(np.zeros(sample_rate * 2, dtype=np.float32))
+        == -70.0
+    )
+    short = media.measure_k_weighted_lufs_16k(tone_1k[:1600])
+    assert np.isfinite(short)
+    assert short > -70.0
+    with pytest.raises(ValueError):
+        media.measure_k_weighted_lufs_16k(np.zeros((2, 160)))
+
+
 def test_normalize_audio_linear_mem_silence_and_low_signal() -> None:
-    silent, input_db, gain_db, output_db = media.normalize_audio_linear_mem(
+    silent, input_lufs, gain_db, output_lufs = media.normalize_audio_linear_mem(
         np.zeros(1600, dtype=np.float32)
     )
     assert silent.dtype == np.float32
     assert np.all(silent == 0.0)
-    assert input_db == -80.0
+    assert np.all(np.isfinite(silent))
+    assert input_lufs == -70.0
     assert gain_db == 0.0
-    assert output_db == -80.0
-    assert all(np.isfinite([input_db, gain_db, output_db]))
+    assert output_lufs == -70.0
+    assert all(np.isfinite([input_lufs, gain_db, output_lufs]))
+
+    empty, empty_input, empty_gain, empty_output = (
+        media.normalize_audio_linear_mem(np.empty(0, dtype=np.float32))
+    )
+    assert empty.shape == (0,)
+    assert [empty_input, empty_gain, empty_output] == [-70.0, 0.0, -70.0]
 
     sample_rate = 16000
     timestamps = np.arange(sample_rate, dtype=np.float64) / sample_rate
     low = 0.01 * np.sin(2.0 * np.pi * 1000.0 * timestamps)
-    normalized, input_db, gain_db, output_db = media.normalize_audio_linear_mem(low)
+    normalized, input_lufs, gain_db, output_lufs = (
+        media.normalize_audio_linear_mem(low)
+    )
     assert normalized.dtype == np.float32
-    assert -44.0 < input_db < -42.5
+    assert -44.0 < input_lufs < -42.0
     assert gain_db == 20.0
-    assert output_db == pytest.approx(input_db + gain_db, abs=0.05)
+    assert output_lufs == pytest.approx(input_lufs + gain_db, abs=0.1)
     assert float(np.max(np.abs(normalized))) == pytest.approx(0.1, abs=0.002)
+
+    target_normalized, target_input, target_gain, target_output = (
+        media.normalize_audio_linear_mem(low, target_lufs=-30.0)
+    )
+    assert target_normalized.dtype == np.float32
+    assert target_gain == pytest.approx(-30.0 - target_input, abs=0.01)
+    assert target_output == pytest.approx(-30.0, abs=0.15)
 
 
 def test_normalize_audio_linear_mem_soft_limits_peaks_and_lower_clamp() -> None:
     impulses = np.zeros(160 * 100, dtype=np.float64)
     impulses[::160] = 0.2
-    normalized, input_db, gain_db, output_db = media.normalize_audio_linear_mem(impulses)
+    normalized, input_lufs, gain_db, output_lufs = (
+        media.normalize_audio_linear_mem(impulses)
+    )
     assert normalized.dtype == np.float32
-    assert gain_db == pytest.approx(-18.0 - input_db, abs=0.01)
+    assert gain_db == pytest.approx(
+        min(20.0, max(-12.0, -16.0 - input_lufs)),
+        abs=0.01,
+    )
     assert 17.0 < gain_db < 19.0
     assert float(np.max(np.abs(normalized))) <= 1.0
     assert float(np.max(np.abs(normalized))) > 0.85
-    assert all(np.isfinite([input_db, gain_db, output_db]))
+    assert all(np.isfinite([input_lufs, gain_db, output_lufs]))
 
-    loud = np.full(1600, 2.0, dtype=np.float64)
-    _normalized_loud, loud_input_db, loud_gain_db, loud_output_db = (
+    sample_rate = 16000
+    timestamps = np.arange(sample_rate * 3, dtype=np.float64) / sample_rate
+    loud = 2.0 * np.sin(2.0 * np.pi * 1000.0 * timestamps)
+    normalized_loud, loud_input_lufs, loud_gain_db, loud_output_lufs = (
         media.normalize_audio_linear_mem(loud)
     )
+    assert normalized_loud.dtype == np.float32
     assert loud_gain_db == -12.0
-    assert loud_input_db == pytest.approx(6.0206, abs=0.01)
-    assert loud_output_db == pytest.approx(loud_input_db + loud_gain_db, abs=0.01)
+    assert loud_input_lufs > 0.0
+    assert loud_output_lufs == pytest.approx(
+        loud_input_lufs + loud_gain_db,
+        abs=0.1,
+    )
+    assert all(
+        np.isfinite([loud_input_lufs, loud_gain_db, loud_output_lufs])
+    )
+
+
+def test_probe_media_detects_vfr_and_handles_zero_frame_rate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"media")
+    core_probe = SimpleNamespace(
+        path=str(source),
+        duration_sec=2.0,
+        width=640,
+        height=360,
+        fps_num=30,
+        fps_den=1,
+        sample_rate=48000,
+        channels=2,
+        total_frames=60,
+        has_audio=True,
+        bit_rate=1000,
+        video_stream_index=0,
+        audio_stream_index=1,
+        has_video=True,
+    )
+    rates = {"r": "30/1", "avg": "24/1"}
+
+    def fake_probe(_source: Path) -> SimpleNamespace:
+        return core_probe
+
+    def fake_extras(
+        _source: Path, _probe: object
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        return (
+            {
+                "r_frame_rate": rates["r"],
+                "avg_frame_rate": rates["avg"],
+                "start_time": "0.0",
+            },
+            {"start_time": "0.0"},
+        )
+
+    monkeypatch.setattr(media, "_core_probe_media", fake_probe)
+    monkeypatch.setattr(media, "_probe_stream_extras", fake_extras)
+
+    vfr = media.probe_media(source)
+    assert vfr.is_vfr is True
+    assert vfr.r_frame_rate == "30/1"
+    assert vfr.avg_frame_rate == "24/1"
+
+    rates.update(r="30000/1001", avg="30000/1001")
+    constant = media.probe_media(source)
+    assert constant.is_vfr is False
+    assert constant.r_frame_rate == "30000/1001"
+
+    rates.update(r="30/1", avg="0/0")
+    zero_rate = media.probe_media(source)
+    assert zero_rate.is_vfr is False
+
+    rates.update(r="30/1", avg="2997/100")
+    near_constant = media.probe_media(source)
+    assert near_constant.is_vfr is False
 
 
 def test_ensure_analysis_assets_cache_hit_miss_force_and_validation(
@@ -276,7 +492,7 @@ def test_ensure_analysis_assets_cache_hit_miss_force_and_validation(
     assert assets.cached is False
     assert len(probe_calls) == 1
     assert len(extract_calls) == 1
-    assert assets.norm_version == media.NORM_VERSION == "v6_mem_linear_16lufs"
+    assert assets.norm_version == media.NORM_VERSION == "v6_mem_kweighted_16lufs"
     assert assets.wav_path == work / "analysis_16k.wav"
     assert assets.rms_path == work / "rms_10ms.npy"
     assert assets.hf_rms_path == work / "hf_rms_10ms.npy"

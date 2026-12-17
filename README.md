@@ -1,10 +1,11 @@
 # vf-cut v6.0.0
 
 Motor standalone de decupagem **Word-Atomic** para vídeos falados. O áudio é
-extraído uma única vez em 16 kHz e normalizado em memória; o Whisper batched
-transcreve macro-chunks do VAD Silero; o alinhador global **MMS-300M**
+extraído uma única vez em 16 kHz e normalizado em memória por loudness
+K-weighted (ITU-R BS.1770-4, alvo `-16 LUFS`); o Whisper batched transcreve
+macro-chunks do VAD Silero com overlap seguro; o alinhador global **MMS-300M**
 (`torchaudio.pipelines.MMS_FA`) alinha 100% das palavras; o planejador aplica
-espaçamento por palavra/frase, trims por palavra e gates editoriais; a
+espaçamento por palavra/frase, descarte/trims por palavra e gates editoriais; a
 verificação cirúrgica audita a timeline editada e o exportador gera Kdenlive
 (default) e, opt-in, MP4 `preview`/`final` via melt.
 
@@ -50,18 +51,21 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
 ## Arquitetura Word-Atomic v6.0.0
 
 1. **Mídia single-pass** (`media.py`): uma única extração FFmpeg 16 kHz PCM16,
-   normalização linear em memória (ganho `[-12, +20] dB`, soft-clip `tanh`
-   acima de `0.85`, alvo `-18 dBFS` ativo), envelopes `rms_10ms.npy` e
+   medição/normalização linear em memória por loudness K-weighted ITU-R
+   BS.1770-4 (alvo `-16 LUFS`, ganho constante limitado a `[-12, +20] dB`,
+   soft-clip `tanh` acima de `0.85`), envelopes `rms_10ms.npy` e
    `hf_rms_10ms.npy`, cache validado por `NORM_VERSION`
-   (`v6_mem_linear_16lufs`).
+   (`v6_mem_kweighted_16lufs`).
 2. **Acústica vetorizada** (`acoustic.py`): RMS e fricativas `2,5–7,5 kHz` em
    passada única, pisos de ruído, vale acústico, `expand_word_acoustic_bounds`
    (protege `/s, z, f, ʃ/` sem invadir vizinhos) e
    `snap_coarticulation_cut`.
 3. **ASR batched** (`asr.py`): Silero VAD 10 ms, macro-chunks de até 28 s
-   quebrando em silêncios >= 1,2 s, `BatchedInferencePipeline` em GPU,
-   fallback explícito CUDA → CPU `int8`, filtro de alucinação por compressão
-   (> 2,4) e taxa impossível (> 8,5 wps com >= 5 tokens).
+   quebrando em silêncios >= 1,2 s ou pausas de respiração >= 120 ms; trecho
+   contínuo sem respiro usa overlap seguro de `0,50 s` com deduplicação de
+   palavras por contexto; `BatchedInferencePipeline` em GPU, fallback explícito
+   CUDA → CPU `int8`, filtro de alucinação por compressão (> 2,4) e taxa
+   impossível (> 8,5 wps com >= 5 tokens).
 4. **Alinhador global MMS-300M** (`aligner.py`): janelas de até 60 s, tokens
    ASCII compatíveis com `MMS_FA`, normalização de números PT/EN/IT, Viterbi
    forçado, fallback `whisper_fallback` por baixa confiança/token vazio/desvio
@@ -75,8 +79,11 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
 6. **Planejador Word-Atomic** (`planner.py`): espaçamento simples por
    `word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms` e
    `crossfade_ms` (presets `tight`/`balanced`/`relaxed` + overrides legados);
-   remoção/aparamento por palavra (`trim_clips`/`excise_ranges`), micro-slip
-   sub-frame com lip-sync e continuidade exata, `RemovedSegment`,
+   descarte por palavra (`discard_word_ids`, `add_discard_word_ids`,
+   `remove_discard_word_ids`), remoção/aparamento por palavra
+   (`trim_clips`/`excise_ranges`), quantização por frame mais próximo com
+   guarda de fonema, fades seletivos (`force_fade_in`/`force_fade_out`),
+   micro-slip sub-frame com lip-sync e continuidade exata, `RemovedSegment`,
    `LongSilentGap` >= 30 s, gates de repetição/destreza/continuidade e
    `auto_apply_safe_actions` (até 3 passadas com rollback).
 7. **Relatórios `vf_core`** (`reports.py`): `EditedTranscript` editado e de
@@ -85,8 +92,9 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
    `edited_transcript.json`.
 8. **Micro-verify cirúrgico** (`verify.py`): auditoria acústica determinística
    em 100% da timeline editada, detecção de silêncios mortos em duas bandas,
-   ASR apenas em janelas de 3 s ao redor de emendas de risco (ou timeline
-   completa com `full_verify=True`), cache por `plan_signature`, gravação de
+   ASR apenas em janelas de 3 s ao redor de emendas de risco (fades forçados,
+   trims, descarte de palavras, retakes ou `risky_cuts`; ou timeline completa
+   com `full_verify=True`), cache por `plan_signature`, gravação de
    `verify_report.json` + `verify_script.md` e descarregamento de VRAM.
 9. **Exportação** (`nle.py` + `vf_core.melt`): Kdenlive (default) e
    `preview`/`final` MP4 opt-in renderizando o `.kdenlive` via melt
@@ -100,11 +108,11 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
 | --- | --- |
 | `cut_health` | FFmpeg, ffprobe, NVENC, disco, Silero VAD (`compute_vad_probs_10ms`), `code_mtime` e probe real do MMS-300M (`aligner.probe.ok`/`device_used`). |
 | `cut_analyze` | Pipeline v6.0.0 completo em 1 passada: assets, Whisper batched, MMS-300M, `WordGraph` e relatórios; aceita `sample_only`. |
-| `cut_transcript` | Lista clipes com `start_sec`/`end_sec`, flags, palavras e `read_progress`. |
-| `cut_plan` | Espaçamento por palavra/frase (`word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`), trims/excisões, gates, `auto_apply_safe_actions`, `verify_audio` e `full_verify`. |
+| `cut_transcript` | Lista clipes com `start_sec`/`end_sec`, flags, palavras (com `word_id` em `include_words=True`) e `read_progress`; `compact=True` devolve todos os clipes em leitura compacta numa única chamada. |
+| `cut_plan` | Espaçamento por palavra/frase (`word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`), descarte por palavra (`discard_word_ids`, `add_discard_word_ids`, `remove_discard_word_ids`), trims/excisões, gates, `auto_apply_safe_actions`, `verify_audio` e `full_verify`. |
 | `cut_export` | Kdenlive (default) e MP4 `preview`/`final` opt-in via melt; `require_verify=True` bloqueia gates pendentes; aceita `text_corrections`. |
 | `cut_reuse_or_status` | Reusa a base verificada do `_vf_cache/` ou diagnostica cache miss sem rodar Whisper. |
-| `cut_locate_phrase` | Localiza palavra/frase no transcript pré-corte com `clip_id`, índices e `numbered_words`. |
+| `cut_locate_phrase` | Localiza palavra/frase no transcript pré-corte com `clip_id`, `word_id`/`word_ids`, índices e `numbered_words`. |
 
 O playbook operacional está em `AGENTS.md`.
 
@@ -116,11 +124,14 @@ vf-cut analyze video.mp4 ./work --language pt --model-size large-v3
 vf-cut analyze video.mp4 ./work --sample-only
 vf-cut analyze video.mp4 ./work --glossary "OpenCode" --glossary "FastAPI"
 vf-cut transcript ./work --limit 40 --include-words
+vf-cut transcript ./work --compact
 vf-cut plan ./work --dry-run
 vf-cut plan ./work --word-gap-ms 40 --sentence-gap-ms 110 --min-cut-silence-ms 160
+vf-cut plan ./work --discard-word-id 12
 vf-cut plan ./work --verify-audio
 vf-cut plan ./work --full-verify --verify-audio
 vf-cut plan ./work --update-mode merge --add-discard-clip-id 7
+vf-cut plan ./work --update-mode merge --add-discard-word-id 12
 vf-cut export ./work --output-dir ./exports
 ```
 
@@ -130,15 +141,23 @@ vf-cut export ./work --output-dir ./exports
 uv sync --extra align
 uv run vf-cut health
 uv run ruff check src tests
-uv run pytest -q
+uv run pytest -m "not real_media" -q
+uv run pytest -m real_media -s
 uv run vf-cut --version
 uv run vf-cut-mcp --check
 ```
 
-O extra `align` usa PyTorch + `torchaudio` (`MMS_FA`) e `transformers`; não
-requer `pyctcdecode` nem `kenlm`. Há fallback CPU, mas CUDA é recomendado para
-o alinhamento MMS-300M. O backend opcional `crisper_whisper` usa:
+O extra `align` usa PyTorch CUDA (`cu128`) + `torchaudio` (`MMS_FA`) e
+`transformers`; não requer `pyctcdecode` nem `kenlm`. Há fallback CPU, mas CUDA
+é recomendado para o alinhamento MMS-300M. O backend opcional `crisper_whisper`
+usa:
 
 ```bash
 uv sync --extra crisper
 ```
+
+O golden smoke `pytest -m real_media` é opt-in e usa `VF_CUT_GOLDEN_VIDEO` se
+definido; sem ele, gera um MP4 sintético com fala via filtro FFmpeg `flite`
+(ou uma mídia em `TesteRapido/`). Se não houver `VF_CUT_GOLDEN_VIDEO`,
+`TesteRapido/` nem `flite`, o teste falha explicitamente instruindo
+`VF_CUT_GOLDEN_VIDEO=<caminho.mp4>`.

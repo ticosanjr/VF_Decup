@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import re
 import threading
 import unicodedata
@@ -25,6 +26,9 @@ except ImportError:  # pragma: no cover - exercised only without the dependency
 MACRO_CHUNK_MAX_SEC = 28.0
 VAD_SPLIT_SILENCE_SEC = 1.2
 VAD_PAD_SEC = 0.20
+MACRO_CHUNK_OVERLAP_SEC = 0.50
+BREATH_SPLIT_MIN_MS = 120
+BREATH_MAX_VAD_PROB = 0.20
 DEFAULT_CUDA_BATCH_SIZE = 8
 DEFAULT_CPU_BATCH_SIZE = 4
 ASR_SAMPLE_RATE = ANALYSIS_SAMPLE_RATE
@@ -46,6 +50,20 @@ _PROMPT_PREFIXES = {
     "es": "Tema y términos de este video:",
 }
 _PROMPT_MAX_CHARS = 850
+
+
+@dataclass(frozen=True)
+class MacroChunk:
+    start_sample_16k: int
+    end_sample_16k: int
+    overlap_left_samples: int = 0
+    overlap_right_samples: int = 0
+
+    def __iter__(self):
+        """Compatibility tuple yielding 48 kHz boundaries for legacy callers."""
+        scale = SAMPLE_RATE // ASR_SAMPLE_RATE
+        yield self.start_sample_16k * scale
+        yield self.end_sample_16k * scale
 
 
 @dataclass
@@ -331,17 +349,68 @@ def _detect_non_speech_spans(
     return spans
 
 
+def _find_breath_split_bin(
+    vad: np.ndarray,
+    start_bin: int,
+    end_bin: int,
+) -> int | None:
+    window_start = start_bin + int(round(18.0 * 100.0))
+    window_end = min(end_bin, start_bin + int(round(MACRO_CHUNK_MAX_SEC * 100.0)))
+    if window_end <= window_start:
+        return None
+    min_breath_bins = max(1, int(round(BREATH_SPLIT_MIN_MS / 10.0)))
+    for run_start, run_end in _find_low_runs(vad < BREATH_MAX_VAD_PROB):
+        clipped_start = max(run_start, window_start)
+        clipped_end = min(run_end, window_end)
+        if clipped_end - clipped_start >= min_breath_bins:
+            return (clipped_start + clipped_end) // 2
+    return None
+
+
 def _split_long_region(
     start_bin: int,
     end_bin: int,
+    vad: np.ndarray,
     rms_db: np.ndarray,
-    max_bins: int,
-) -> list[tuple[int, int]]:
-    chunks: list[tuple[int, int]] = []
-    cursor = start_bin
-    while end_bin - cursor > max_bins:
-        search_start = cursor + int(round(20.0 * 100.0))
-        search_end = min(cursor + max_bins, end_bin)
+    *,
+    total_samples_16k: int,
+) -> list[MacroChunk]:
+    max_bins = max(1, int(round(MACRO_CHUNK_MAX_SEC * 100.0)))
+    overlap_bins = max(
+        1,
+        int(round(MACRO_CHUNK_OVERLAP_SEC * 100.0)),
+    )
+    half_left_overlap = overlap_bins // 2
+    half_right_overlap = overlap_bins - half_left_overlap
+    chunks: list[MacroChunk] = []
+    queue: list[tuple[int, int, int]] = [(start_bin, end_bin, 0)]
+    while queue:
+        current_start, current_end, left_overlap_samples = queue.pop(0)
+        if current_end <= current_start:
+            continue
+        duration_bins = current_end - current_start
+        if duration_bins <= max_bins:
+            start_16k = min(total_samples_16k, current_start * BIN_SAMPLES_16K)
+            end_16k = min(total_samples_16k, current_end * BIN_SAMPLES_16K)
+            if end_16k > start_16k:
+                chunks.append(
+                    MacroChunk(
+                        start_sample_16k=start_16k,
+                        end_sample_16k=end_16k,
+                        overlap_left_samples=left_overlap_samples,
+                        overlap_right_samples=0,
+                    )
+                )
+            continue
+
+        breath_bin = _find_breath_split_bin(vad, current_start, current_end)
+        if breath_bin is not None:
+            queue.append((current_start, breath_bin, left_overlap_samples))
+            queue.append((breath_bin, current_end, 0))
+            continue
+
+        search_start = current_start + int(round(22.0 * 100.0))
+        search_end = min(current_end, current_start + max_bins)
         split_bin = (search_start + search_end) // 2
         if rms_db.size > 0 and search_end > search_start:
             window_start = min(search_start, rms_db.size)
@@ -351,11 +420,35 @@ def _split_long_region(
                 finite = np.where(np.isfinite(window), window, np.inf)
                 if bool(np.any(np.isfinite(finite))):
                     split_bin = window_start + int(np.argmin(finite))
-        split_bin = max(cursor + 1, min(split_bin, end_bin - 1))
-        chunks.append((cursor, split_bin))
-        cursor = split_bin
-    if end_bin > cursor:
-        chunks.append((cursor, end_bin))
+        split_bin = max(current_start + 1, min(split_bin, current_end - 1))
+        left_end_bin = min(
+            current_end,
+            split_bin + half_left_overlap,
+            current_start + max_bins,
+        )
+        if left_end_bin <= current_start:
+            left_end_bin = min(current_end, current_start + 1)
+        right_start_bin = max(
+            current_start,
+            min(split_bin - half_right_overlap, current_end - 1),
+        )
+        overlap_bins_actual = max(0, left_end_bin - right_start_bin)
+        overlap_samples = overlap_bins_actual * BIN_SAMPLES_16K
+        left_start_16k = min(
+            total_samples_16k,
+            current_start * BIN_SAMPLES_16K,
+        )
+        left_end_16k = min(total_samples_16k, left_end_bin * BIN_SAMPLES_16K)
+        if left_end_16k > left_start_16k:
+            chunks.append(
+                MacroChunk(
+                    start_sample_16k=left_start_16k,
+                    end_sample_16k=left_end_16k,
+                    overlap_left_samples=left_overlap_samples,
+                    overlap_right_samples=overlap_samples,
+                )
+            )
+        queue.append((right_start_bin, current_end, overlap_samples))
     return chunks
 
 
@@ -365,8 +458,8 @@ def build_macro_chunks(
     rms_db_10ms: np.ndarray,
     *,
     noise_floor_db: float,
-) -> tuple[list[tuple[int, int]], list[tuple[int, int, float]]]:
-    """Pack continuous VAD speech into <=28 s macro-chunks and flag loud noise."""
+) -> tuple[list[MacroChunk], list[tuple[int, int, float]]]:
+    """Build <=28 s VAD macro-chunks with breath split or safe 0.50 s overlap."""
     del noise_floor_db
     audio = np.asarray(audio_16k, dtype=np.float32)
     if audio.ndim != 1:
@@ -380,7 +473,7 @@ def build_macro_chunks(
     if bin_count <= 0:
         return [], []
     vad = vad[:bin_count]
-    total_48k = int(audio.size) * SAMPLE_RATE // ASR_SAMPLE_RATE
+    total_samples_16k = int(audio.size)
 
     non_speech_spans = _detect_non_speech_spans(vad, rms, bin_count)
 
@@ -414,20 +507,140 @@ def build_macro_chunks(
         else:
             padded_regions.append((padded_start, padded_end))
 
-    max_bins = int(round(MACRO_CHUNK_MAX_SEC * 100.0))
-    chunks: list[tuple[int, int]] = []
+    chunks: list[MacroChunk] = []
     for region_start, region_end in padded_regions:
-        for start_bin, end_bin in _split_long_region(
-            region_start,
-            region_end,
-            rms,
-            max_bins,
-        ):
-            start_sample = min(total_48k, start_bin * BIN_SAMPLES_48K)
-            end_sample = min(total_48k, end_bin * BIN_SAMPLES_48K)
-            if end_sample > start_sample:
-                chunks.append((start_sample, end_sample))
+        chunks.extend(
+            _split_long_region(
+                region_start,
+                region_end,
+                vad,
+                rms,
+                total_samples_16k=total_samples_16k,
+            )
+        )
     return chunks, non_speech_spans
+
+
+def _dedupe_word_key(text: str) -> str:
+    folded = _fold_text(text)
+    return "".join(_WORD_RE.findall(folded))
+
+
+def _word_midpoint_samples(word: object) -> float:
+    raw_start = getattr(word, "start_sample", 0)
+    raw_end = getattr(word, "end_sample", raw_start)
+    try:
+        start = float(raw_start)
+    except (TypeError, ValueError):
+        start = 0.0
+    try:
+        end = float(raw_end)
+    except (TypeError, ValueError):
+        end = start
+    return (start + max(start, end)) / 2.0
+
+
+def deduplicate_overlap_words(
+    chunk_results: Sequence[tuple[MacroChunk, list[RawAsrWord]]],
+) -> list[RawAsrWord]:
+    """Remove duplicate words inside chunk overlap zones preserving context."""
+    if not chunk_results:
+        return []
+    if len(chunk_results) == 1:
+        return sorted(
+            chunk_results[0][1],
+            key=lambda word: int(getattr(word, "start_sample", 0)),
+        )
+    alive = [
+        [True for _ in words]
+        for _chunk, words in chunk_results
+    ]
+    scale = SAMPLE_RATE // ASR_SAMPLE_RATE
+    max_time_jitter = int(round(0.25 * SAMPLE_RATE))
+    for index in range(len(chunk_results) - 1):
+        left_chunk, left_words = chunk_results[index]
+        right_chunk, right_words = chunk_results[index + 1]
+        zone_start = max(
+            left_chunk.start_sample_16k,
+            right_chunk.start_sample_16k,
+        ) * scale
+        zone_end = min(
+            left_chunk.end_sample_16k,
+            right_chunk.end_sample_16k,
+        ) * scale
+        if zone_end <= zone_start:
+            continue
+        left_candidates = [
+            word_index
+            for word_index, word in enumerate(left_words)
+            if alive[index][word_index]
+            and zone_start <= _word_midpoint_samples(word) <= zone_end
+        ]
+        right_candidates = [
+            word_index
+            for word_index, word in enumerate(right_words)
+            if alive[index + 1][word_index]
+            and zone_start <= _word_midpoint_samples(word) <= zone_end
+        ]
+        used_right: set[int] = set()
+        for left_index in left_candidates:
+            left_word = left_words[left_index]
+            left_key = _dedupe_word_key(str(getattr(left_word, "text", "")))
+            left_mid = _word_midpoint_samples(left_word)
+            best_right: int | None = None
+            best_delta = float("inf")
+            for right_index in right_candidates:
+                if right_index in used_right:
+                    continue
+                right_word = right_words[right_index]
+                right_key = _dedupe_word_key(
+                    str(getattr(right_word, "text", ""))
+                )
+                if left_key != right_key:
+                    continue
+                right_mid = _word_midpoint_samples(right_word)
+                delta = abs(left_mid - right_mid)
+                intervals_overlap = (
+                    min(
+                        float(getattr(left_word, "end_sample", left_mid)),
+                        float(getattr(right_word, "end_sample", right_mid)),
+                    )
+                    > max(
+                        float(getattr(left_word, "start_sample", left_mid)),
+                        float(getattr(right_word, "start_sample", right_mid)),
+                    )
+                )
+                if intervals_overlap or delta <= max_time_jitter:
+                    if delta < best_delta:
+                        best_delta = delta
+                        best_right = right_index
+            if best_right is None:
+                continue
+            used_right.add(best_right)
+            right_mid = _word_midpoint_samples(right_words[best_right])
+            left_distance = left_mid - left_chunk.start_sample_16k * scale
+            right_distance = (
+                right_chunk.end_sample_16k * scale - right_mid
+            )
+            if right_distance > left_distance:
+                alive[index][left_index] = False
+            else:
+                alive[index + 1][best_right] = False
+
+    kept: list[tuple[int, int, int, RawAsrWord]] = []
+    for chunk_index, (_chunk, words) in enumerate(chunk_results):
+        for word_index, word in enumerate(words):
+            if alive[chunk_index][word_index]:
+                kept.append(
+                    (
+                        int(getattr(word, "start_sample", 0)),
+                        chunk_index,
+                        word_index,
+                        word,
+                    )
+                )
+    kept.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in kept]
 
 
 def _get_value(obj: object, name: str, default: object = None) -> object:
@@ -495,9 +708,31 @@ def _segment_word_count(segment: object, words: list[object]) -> int:
     return len(_WORD_RE.findall(text))
 
 
+def _supported_transcribe_kwargs(
+    method: object,
+    candidates: dict[str, object],
+) -> dict[str, object]:
+    try:
+        signature = inspect.signature(method)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return dict(candidates)
+    parameters = signature.parameters
+    accepts_var_keyword = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    if accepts_var_keyword:
+        return dict(candidates)
+    return {
+        key: value
+        for key, value in candidates.items()
+        if key in parameters
+    }
+
+
 def _run_transcriber(
     audio_16k: np.ndarray,
-    chunks: Sequence[tuple[int, int]],
+    chunks: Sequence[MacroChunk],
     vad_probs_10ms: np.ndarray,
     *,
     language: str,
@@ -523,18 +758,15 @@ def _run_transcriber(
     batch_size = (
         DEFAULT_CUDA_BATCH_SIZE if device == "cuda" else DEFAULT_CPU_BATCH_SIZE
     )
-    words: list[RawAsrWord] = []
+    chunk_results: list[tuple[MacroChunk, list[RawAsrWord]]] = []
+    total_samples = int(
+        round(audio_16k.size * SAMPLE_RATE / ASR_SAMPLE_RATE)
+    )
     detected_language = language or ""
     language_probability = 0.0
-    for chunk_index, (chunk_start_48k, chunk_end_48k) in enumerate(chunks):
-        start_16k = max(
-            0,
-            int(round(chunk_start_48k * ASR_SAMPLE_RATE / SAMPLE_RATE)),
-        )
-        end_16k = min(
-            audio_16k.size,
-            int(round(chunk_end_48k * ASR_SAMPLE_RATE / SAMPLE_RATE)),
-        )
+    for chunk_index, chunk in enumerate(chunks):
+        start_16k = max(0, min(int(chunk.start_sample_16k), audio_16k.size))
+        end_16k = max(start_16k, min(int(chunk.end_sample_16k), audio_16k.size))
         if end_16k <= start_16k:
             continue
         chunk_audio = np.asarray(
@@ -542,18 +774,18 @@ def _run_transcriber(
             dtype=np.float32,
         )
         chunk_offset_sec = start_16k / ASR_SAMPLE_RATE
-        kwargs: dict[str, object] = {
+        chunk_words: list[RawAsrWord] = []
+        candidates: dict[str, object] = {
             "language": language or None,
             "word_timestamps": True,
             "condition_on_previous_text": False,
-            "vad_filter": False,
-            "beam_size": 5,
             "hotwords": hotwords,
         }
         if initial_prompt and chunk_index == 0:
-            kwargs["initial_prompt"] = initial_prompt
+            candidates["initial_prompt"] = initial_prompt
         if use_pipeline:
-            kwargs["batch_size"] = batch_size
+            candidates["batch_size"] = batch_size
+        kwargs = _supported_transcribe_kwargs(transcriber.transcribe, candidates)
         segments, info = transcriber.transcribe(chunk_audio, **kwargs)
         if info is not None:
             info_language = _get_value(info, "language", None)
@@ -618,10 +850,9 @@ def _run_transcriber(
                 global_end = max(global_start, chunk_offset_sec + word_end)
                 start_sample = int(round(global_start * SAMPLE_RATE))
                 end_sample = int(round(global_end * SAMPLE_RATE))
-                total_samples = int(round(audio_16k.size * SAMPLE_RATE / ASR_SAMPLE_RATE))
                 start_sample = max(0, min(start_sample, max(0, total_samples - 1)))
                 end_sample = max(start_sample + 1, min(end_sample, total_samples))
-                words.append(
+                chunk_words.append(
                     RawAsrWord(
                         text=text,
                         start_sample=start_sample,
@@ -637,6 +868,8 @@ def _run_transcriber(
                         ),
                     )
                 )
+        chunk_results.append((chunk, chunk_words))
+    words = deduplicate_overlap_words(chunk_results)
     return words, detected_language, language_probability
 
 

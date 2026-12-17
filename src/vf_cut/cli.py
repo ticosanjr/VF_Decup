@@ -83,6 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
     transcript.add_argument("--limit", type=int, default=40)
     transcript.add_argument("--include-words", action="store_true")
     transcript.add_argument("--overlap", type=int, default=None)
+    transcript.add_argument("--compact", action="store_true")
 
     analyze = subparsers.add_parser("analyze")
     analyze.add_argument("video_path")
@@ -134,6 +135,9 @@ def _build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--no-auto-drop-hallucinations", action="store_true")
     plan.add_argument("--auto-drop-retakes", action="store_true")
     plan.add_argument("--discard-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--discard-word-id", action="append", type=int, default=[])
+    plan.add_argument("--add-discard-word-id", action="append", type=int, default=[])
+    plan.add_argument("--remove-discard-word-id", action="append", type=int, default=[])
     plan.add_argument("--confirm-keep-clip-id", action="append", type=int, default=[])
     plan.add_argument(
         "--update-mode",
@@ -250,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.limit,
                 include_words=args.include_words,
                 overlap=args.overlap,
+                compact=args.compact,
             )
         elif args.command == "analyze":
             payload = _analyze_impl(
@@ -305,6 +310,9 @@ def main(argv: list[str] | None = None) -> int:
                     for item in _parse_json_items(value, "--discard-ranges")
                 ],
                 discard_clip_ids=args.discard_clip_id,
+                discard_word_ids=args.discard_word_id,
+                add_discard_word_ids=args.add_discard_word_id,
+                remove_discard_word_ids=args.remove_discard_word_id,
                 confirm_keep_clip_ids=args.confirm_keep_clip_id,
                 update_mode=args.update_mode,
                 add_discard_clip_ids=args.add_discard_clip_id,

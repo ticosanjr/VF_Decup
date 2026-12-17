@@ -402,6 +402,81 @@ def test_graph_layer1_flags_hallucinations_fillers_stutter_and_retakes(
     assert all("RETAKE_CANDIDATE" not in word.flags for word in enumeration.words)
 
 
+def test_graph_forwards_vad_probs_to_acoustic_expansion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _media(tmp_path)
+    captured: dict[str, object] = {}
+
+    def spy(
+        words: list[models.WordNode],
+        rms_db: np.ndarray,
+        hf_db: np.ndarray,
+        **kwargs: object,
+    ) -> list[models.WordNode]:
+        del rms_db, hf_db
+        captured["vad"] = kwargs.get("vad_probs_10ms")
+        return list(words)
+
+    monkeypatch.setattr(graph_module, "expand_word_acoustic_bounds", spy)
+    vad = np.full(500, 0.1, dtype=np.float64)
+    built = graph_module.build_word_graph(
+        [_node(0, "alfa", 0, 4800)],
+        [],
+        np.full(500, -60.0, dtype=np.float64),
+        np.full(500, -80.0, dtype=np.float64),
+        vad_probs_10ms=vad,
+        media_samples=media.duration_samples,
+    )
+    assert captured["vad"] is vad
+    assert built.words[0].text == "alfa"
+
+
+def test_graph_detects_fuzzy_mid_sentence_retake_and_preserves_numbers(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -20.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    fuzzy_tokens = (
+        "quando o processamento fonetico termina agora "
+        "o processamentos fonetico comeca"
+    ).split()
+    fuzzy_words = [
+        _node(index, token, index * 4800, (index + 1) * 4800)
+        for index, token in enumerate(fuzzy_tokens)
+    ]
+    fuzzy = graph_module.build_word_graph(
+        fuzzy_words,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    assert any("RETAKE_CANDIDATE" in word.flags for word in fuzzy.words)
+    assert any("RETAKE_CANDIDATE" in clip.flags for clip in fuzzy.clips)
+
+    for text in (
+        "passo 1 hoje passo 2 amanha",
+        "primeira etapa agora segunda etapa depois",
+        "nao tem MP4 nao tem audio",
+    ):
+        words = [
+            _node(index, token, index * 4800, (index + 1) * 4800)
+            for index, token in enumerate(text.split())
+        ]
+        built = graph_module.build_word_graph(
+            words,
+            [],
+            rms,
+            hf,
+            media_samples=media.duration_samples,
+        )
+        assert all("RETAKE_CANDIDATE" not in word.flags for word in built.words)
+        assert all("RETAKE_CANDIDATE" not in clip.flags for clip in built.clips)
+
+
 def test_planner_word_and_sentence_spacing_and_no_jump_cut(
     tmp_path: Path,
 ) -> None:
@@ -486,6 +561,203 @@ def test_planner_zero_spacing_edge_keeps_valid_spans(tmp_path: Path) -> None:
             previous.audio_timeline_out_sample
             == following.audio_timeline_in_sample
         )
+
+
+def test_planner_round_quantization_and_phoneme_guard(tmp_path: Path) -> None:
+    plain_dir = tmp_path / "round"
+    plain_dir.mkdir()
+    _m1, _g1, plain_work = _single_word_graph(
+        plain_dir,
+        [("alfa", 1700, 2500)],
+        separate_clips=True,
+    )
+    plain = planner.build_cut_plan(plain_work, inspect_long_gaps=False)
+    plain_segment = plain.segments[0]
+    assert plain_segment.source_in_frame == 1
+    assert plain_segment.source_out_frame == 2
+
+    guard_dir = tmp_path / "guard"
+    guard_dir.mkdir()
+    _m2, _g2, guard_work = _single_word_graph(
+        guard_dir,
+        [("alfa", 1590, 1610)],
+        separate_clips=True,
+    )
+    guarded = planner.build_cut_plan(guard_work, inspect_long_gaps=False)
+    guarded_segment = guarded.segments[0]
+    # round() would place source_in at frame 1 (1600 > 1590) and source_out
+    # at frame 1 (1600 < 1610); the phoneme guard falls back to floor/ceil.
+    assert guarded_segment.source_in_frame == 0
+    assert guarded_segment.source_out_frame == 2
+    assert guarded_segment.audio_source_in_sample == 0
+    assert guarded_segment.force_fade_in is False
+    assert guarded_segment.force_fade_out is False
+
+
+def test_planner_force_fade_flags_follow_high_energy_and_clean_valleys(
+    tmp_path: Path,
+) -> None:
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    _m1, _g1, clean_work = _single_word_graph(
+        clean_dir,
+        [("alfa", 0, 48000), ("beta", 67200, 115200)],
+        separate_clips=True,
+        rms_value=-70.0,
+    )
+    clean_plan = planner.build_cut_plan(
+        clean_work,
+        word_gap_ms=30,
+        sentence_gap_ms=100,
+        min_cut_silence_ms=150,
+        inspect_long_gaps=False,
+    )
+    for segment in clean_plan.segments:
+        assert segment.force_fade_in is False
+        assert segment.force_fade_out is False
+
+    loud_dir = tmp_path / "loud"
+    loud_dir.mkdir()
+    _m2, _g2, loud_work = _single_word_graph(
+        loud_dir,
+        [("alfa", 0, 48000), ("beta", 67200, 115200)],
+        separate_clips=True,
+        rms_value=-20.0,
+    )
+    loud_plan = planner.build_cut_plan(
+        loud_work,
+        word_gap_ms=30,
+        sentence_gap_ms=100,
+        min_cut_silence_ms=150,
+        inspect_long_gaps=False,
+    )
+    assert len(loud_plan.segments) == 2
+    assert all(segment.force_fade_in is True for segment in loud_plan.segments)
+    assert all(segment.force_fade_out is True for segment in loud_plan.segments)
+
+
+def test_planner_preserves_non_speech_audio_and_allows_explicit_discard(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    words = [
+        _node(0, "alfa", 0, 48000, clip_id=0, index_in_clip=0),
+        _node(1, "beta", 96000, 144000, clip_id=1, index_in_clip=0),
+    ]
+    speech_clips = [
+        _clip(0, [words[0]]),
+        _clip(1, [words[1]]),
+    ]
+    non_speech = models.AtomicClip(
+        clip_id=5,
+        kind="non_speech_audio",
+        start_sample=67200,
+        end_sample=81600,
+        peak_db=-18.0,
+        flags=["NON_SPEECH_AUDIO"],
+    )
+    graph = models.WordGraph(
+        duration_samples=models.seconds_to_samples(media.duration_sec),
+        words=words,
+        clips=[speech_clips[0], non_speech, speech_clips[1]],
+    )
+    work = tmp_path / "work_non_speech"
+    work.mkdir()
+    (work / "media.json").write_text(media.model_dump_json(), encoding="utf-8")
+    (work / "word_graph.json").write_text(
+        graph.model_dump_json(),
+        encoding="utf-8",
+    )
+    bins = max(1, graph.duration_samples // 480)
+    np.save(work / "rms_10ms.npy", np.full(bins, -60.0))
+    np.save(work / "hf_rms_10ms.npy", np.full(bins, -80.0))
+
+    preserved = planner.build_cut_plan(work, inspect_long_gaps=False)
+    assert preserved.dropped_clip_ids == []
+    assert len(preserved.segments) == 3
+    non_speech_mid = models.seconds_to_samples(1.55)
+    assert any(
+        models.frame_to_sample(segment.source_in_frame, 30, 1)
+        <= non_speech_mid
+        <= models.frame_to_sample(segment.source_out_frame, 30, 1)
+        for segment in preserved.segments
+    )
+
+    discarded = planner.build_cut_plan(
+        work,
+        discard_clip_ids=[5],
+        inspect_long_gaps=False,
+    )
+    assert 5 in discarded.dropped_clip_ids
+    assert len(discarded.segments) == 2
+    assert any(
+        removed.source_in_sample <= 67200
+        and removed.source_out_sample >= 81600
+        for removed in discarded.removed_segments
+    )
+
+
+def test_planner_discard_word_ids_and_merge_add_remove(tmp_path: Path) -> None:
+    _media_info, _graph, work = _grouped_graph(
+        tmp_path,
+        [
+            [
+                ("um", 0, 9600),
+                ("dois", 14400, 24000),
+                ("tres", 28800, 38400),
+                ("quatro", 43200, 52800),
+            ]
+        ],
+    )
+    first = planner.build_cut_plan(
+        work,
+        discard_word_ids=[1],
+        inspect_long_gaps=False,
+    )
+    assert first.dropped_word_ids == [1]
+    transcript = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    words = [
+        word.word
+        for sentence in transcript.sentences
+        for word in sentence.words
+    ]
+    assert words == ["um", "tres", "quatro"]
+
+    merged = planner.build_cut_plan(
+        work,
+        update_mode="merge",
+        add_discard_word_ids=[2],
+        inspect_long_gaps=False,
+    )
+    assert merged.dropped_word_ids == [1, 2]
+    removed = planner.build_cut_plan(
+        work,
+        update_mode="merge",
+        remove_discard_word_ids=[1],
+        inspect_long_gaps=False,
+    )
+    assert removed.dropped_word_ids == [2]
+
+
+def test_planner_merges_overlapping_round_spans(tmp_path: Path) -> None:
+    _media_info, _graph, work = _single_word_graph(
+        tmp_path,
+        [("alfa", 0, 1590), ("beta", 1590, 3180)],
+        separate_clips=True,
+    )
+    plan = planner.build_cut_plan(
+        work,
+        word_gap_ms=0,
+        sentence_gap_ms=0,
+        min_cut_silence_ms=0,
+        inspect_long_gaps=False,
+    )
+    assert len(plan.segments) == 1
+    segment = plan.segments[0]
+    assert segment.source_out_frame > segment.source_in_frame
+    assert segment.audio_timeline_out_sample == plan.total_timeline_samples
 
 
 def test_planner_excise_wrong_word_middle_and_validate_errors(
@@ -677,7 +949,7 @@ def test_planner_coarticulation_snaps_and_sets_fade(
     )
     assert len(plan.segments) == 2
     assert plan.segments[0].fade_out_samples >= 480
-    assert plan.segments[0].audio_source_out_sample <= 48960
+    assert plan.segments[0].force_fade_out is True
 
 
 def test_planner_retake_auto_apply_and_enumeration_no_false_positive(
@@ -849,7 +1121,7 @@ def test_planner_dry_run_and_errors(tmp_path: Path) -> None:
         "edited_transcript.json",
     ):
         assert not (work / name).exists()
-    with pytest.raises(planner.PlannerError, match="no kept words"):
+    with pytest.raises(planner.PlannerError, match="no kept units"):
         planner.build_cut_plan(
             work,
             discard_clip_ids=[0, 1],

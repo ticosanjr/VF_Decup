@@ -519,6 +519,66 @@ def test_cut_plan_rejects_mismatched_edited_duration_and_join_rules() -> None:
         )
 
 
+def test_media_info_vfr_fields_default_and_explicit() -> None:
+    media = _media()
+    assert media.is_vfr is False
+    assert media.r_frame_rate == ""
+    assert media.avg_frame_rate == ""
+
+    vfr = models.MediaInfo.model_validate(
+        media.model_dump()
+        | {
+            "is_vfr": True,
+            "r_frame_rate": "30000/1001",
+            "avg_frame_rate": "2997/100",
+        }
+    )
+    assert vfr.is_vfr is True
+    assert vfr.r_frame_rate == "30000/1001"
+    assert vfr.avg_frame_rate == "2997/100"
+    with pytest.raises(ValidationError):
+        models.MediaInfo.model_validate(media.model_dump() | {"extra_vfr": True})
+
+
+def test_cut_segment_audio_trim_fields_default_and_negative_rejected() -> None:
+    segment = _segment(
+        "s1",
+        source_in_frame=0,
+        source_out_frame=30,
+        timeline_in_frame=0,
+        timeline_out_frame=30,
+    )
+    assert segment.audio_trim_in_ms == 0.0
+    assert segment.audio_trim_out_ms == 0.0
+
+    trimmed = models.CutSegment.model_validate(
+        segment.model_dump() | {"audio_trim_in_ms": 4.25, "audio_trim_out_ms": 6.5}
+    )
+    assert trimmed.audio_trim_in_ms == 4.25
+    assert trimmed.audio_trim_out_ms == 6.5
+    with pytest.raises(ValidationError):
+        models.CutSegment.model_validate(
+            segment.model_dump() | {"audio_trim_in_ms": -0.1}
+        )
+    with pytest.raises(ValidationError):
+        models.CutSegment.model_validate(
+            segment.model_dump() | {"audio_trim_out_ms": -0.1}
+        )
+
+
+@pytest.mark.parametrize("name", ["tight", "balanced", "relaxed"])
+def test_cut_plan_profile_alias_matches_spacing(name: models.Aggressiveness) -> None:
+    spacing = models.resolve_spacing(name)
+    plan = _plan([], total_timeline_samples=0, spacing=spacing)
+    profile = plan.profile
+    assert profile.min_silence_ms == spacing.min_cut_silence_ms
+    assert profile.max_pause_ms == spacing.word_gap_ms
+    assert profile.pad_before_ms >= 30
+    assert profile.pad_after_ms >= 50
+    assert profile.crossfade_ms == spacing.crossfade_ms
+    assert "profile" not in plan.model_dump()
+
+
 def test_shared_fixtures_build_valid_objects(
     synthetic_media: models.MediaInfo,
     make_word_graph: Callable[..., models.WordGraph],
@@ -530,3 +590,38 @@ def test_shared_fixtures_build_valid_objects(
     assert graph.duration_samples == models.SAMPLE_RATE
     wav_path = make_wav_16k(seconds=0.1)
     assert wav_path.is_file()
+
+def test_cut_segment_force_fade_fields_default_and_explicit() -> None:
+    segment = _segment(
+        "s1",
+        source_in_frame=0,
+        source_out_frame=30,
+        timeline_in_frame=0,
+        timeline_out_frame=30,
+    )
+    assert segment.force_fade_in is False
+    assert segment.force_fade_out is False
+
+    flagged = models.CutSegment.model_validate(
+        segment.model_dump()
+        | {"force_fade_in": True, "force_fade_out": True}
+    )
+    assert flagged.force_fade_in is True
+    assert flagged.force_fade_out is True
+    assert flagged.model_dump()["force_fade_in"] is True
+    assert flagged.model_dump()["force_fade_out"] is True
+
+
+def test_cut_plan_dropped_word_ids_default_and_explicit() -> None:
+    plan = _two_segment_plan()
+    assert plan.dropped_word_ids == []
+    explicit = models.CutPlan.model_validate(
+        plan.model_dump() | {"dropped_word_ids": [2, 5, 9]}
+    )
+    assert explicit.dropped_word_ids == [2, 5, 9]
+    assert explicit.segments == plan.segments
+    with pytest.raises(ValidationError):
+        models.CutPlan.model_validate(
+            plan.model_dump() | {"dropped_word_ids": [1], "unknown": True}
+        )
+

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,6 +51,8 @@ def _segment(
     fade_in_samples: int = 0,
     fade_out_samples: int = 0,
     applied_join_in: str = "hard",
+    force_fade_in: bool = False,
+    force_fade_out: bool = False,
 ) -> models.CutSegment:
     def _f(frame: int) -> int:
         return models.frame_to_sample(frame, fps_num, fps_den)
@@ -73,6 +76,8 @@ def _segment(
         first_word_start_sample=source_in,
         last_word_end_sample=source_out,
         applied_join_in=applied_join_in,  # type: ignore[arg-type]
+        force_fade_in=force_fade_in,
+        force_fade_out=force_fade_out,
     )
 
 
@@ -88,6 +93,7 @@ def _make_plan(
     spacing: models.SpacingConfig | None = None,
     join_offset_samples: int = 0,
     fades: tuple[int, int] = (0, 0),
+    force_fades: dict[int, tuple[bool, bool]] | None = None,
 ) -> models.CutPlan:
     media = _media(tmp_path, total_frames=total_frames)
     fps_num = media.fps_num
@@ -114,6 +120,7 @@ def _make_plan(
             segments_prev.audio_source_out_sample += join_offset_samples
             segments_prev.audio_timeline_out_sample += join_offset_samples
         fade_in, fade_out = fades if index == 0 else (0, fades[1])
+        force_in, force_out = (force_fades or {}).get(index, (False, False))
         segments.append(
             _segment(
                 f"s{index + 1}",
@@ -128,6 +135,8 @@ def _make_plan(
                 fade_in_samples=fade_in,
                 fade_out_samples=fade_out,
                 applied_join_in=join,
+                force_fade_in=force_in,
+                force_fade_out=force_out,
             )
         )
     total_samples = models.frame_to_sample(
@@ -209,6 +218,20 @@ def test_compute_plan_signature_depends_on_version_and_segment_fields(
     changed_segment = plan.segments[0].model_copy(update={"fade_in_samples": 12})
     changed = plan.model_copy(update={"segments": [changed_segment, plan.segments[1]]})
     assert verify.compute_plan_signature(changed) != signature
+    forced_segment = plan.segments[0].model_copy(
+        update={"force_fade_out": True}
+    )
+    forced = plan.model_copy(
+        update={"segments": [forced_segment, plan.segments[1]]}
+    )
+    assert verify.compute_plan_signature(forced) != signature
+    faded_segment = plan.segments[0].model_copy(
+        update={"fade_out_samples": 960}
+    )
+    faded = plan.model_copy(
+        update={"segments": [faded_segment, plan.segments[1]]}
+    )
+    assert verify.compute_plan_signature(faded) != signature
     versioned = plan.model_copy(update={"version": "6.0"})
     assert verify.compute_plan_signature(versioned) == signature
     other_version = plan.model_copy(update={"version": "7.0"})
@@ -276,6 +299,23 @@ def test_render_edited_audio_16k_returns_seam_map_and_linear_fades(
     assert seam["right_clip_id"] == "s2"
     assert seam["risky"] is True
     assert rendered[verify.VERIFY_SAMPLE_RATE * 10 - 1] == pytest.approx(0.0, abs=0.02)
+
+
+def test_render_edited_audio_16k_marks_forced_edge_seam_risky(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 300), (600, 900)],
+        force_fades={0: (False, True)},
+    )
+    sample_rate = verify.VERIFY_SAMPLE_RATE
+    audio = np.ones(sample_rate * 30, dtype=np.float32)
+    rendered, seams = verify.render_edited_audio_16k(plan, audio)
+    assert rendered.size == sample_rate * 20
+    assert len(seams) == 1
+    assert seams[0]["seam_edit_sec"] == pytest.approx(10.0, abs=0.001)
+    assert seams[0]["risky"] is True
 
 
 def test_run_read_only_verify_surgical_windows_cache_and_force(
@@ -360,10 +400,17 @@ def test_run_read_only_verify_surgical_windows_cache_and_force(
 
 def test_run_read_only_verify_no_risky_seams_skips_asr(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan = _make_plan(tmp_path, [(0, 300), (600, 900)])
     graph = _empty_graph(plan)
     audio = np.zeros(verify.VERIFY_SAMPLE_RATE * 30, dtype=np.float32)
+    unloaded: list[str] = []
+    monkeypatch.setattr(
+        verify.asr,
+        "unload_asr_models",
+        lambda: unloaded.append("unloaded"),
+    )
 
     def factory(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("ASR must not run when no seam is risky")
@@ -377,8 +424,35 @@ def test_run_read_only_verify_no_risky_seams_skips_asr(
     )
     assert summary.heard_repetitions_count == 0
     assert summary.incremental_chunks_transcribed == 0
+    assert unloaded == ["unloaded"]
     assert (tmp_path / "verify_report.json").is_file()
     assert (tmp_path / "verify_script.md").is_file()
+
+
+def test_run_read_only_verify_selects_forced_fade_seam_window(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 300), (600, 900)],
+        force_fades={0: (False, True)},
+    )
+    graph = _empty_graph(plan)
+    audio = np.zeros(verify.VERIFY_SAMPLE_RATE * 30, dtype=np.float32)
+    model = _FakeVerifyModel()
+    summary = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        tmp_path,
+        model_factory=lambda _size, *, device, compute_type: model,
+    )
+    assert summary.incremental_chunks_transcribed == 1
+    assert len(model.calls) == 1
+    assert model.calls[0].size == pytest.approx(
+        3.0 * verify.VERIFY_SAMPLE_RATE,
+        abs=1,
+    )
 
 
 def test_run_read_only_verify_merges_nearby_windows_and_full_verify(
@@ -415,6 +489,140 @@ def test_run_read_only_verify_merges_nearby_windows_and_full_verify(
     )
     assert len(full_model.calls) == 1
     assert full_model.calls[0].size == int(6.0 * verify.VERIFY_SAMPLE_RATE)
+
+
+def test_run_read_only_verify_marks_only_trimmed_seam_window(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 60), (120, 180), (240, 300)],
+        total_frames=900,
+        applied_trims=[
+            models.ClipTrim(clip_id=0, trim_start_at_word_index=1)
+        ],
+    )
+    dropped = models.WordNode(
+        word_id=1,
+        clip_id=1,
+        index_in_clip=1,
+        text="excised",
+        norm_text="excised",
+        phonetic_start_sample=336000,
+        phonetic_end_sample=345600,
+        acoustic_start_sample=336000,
+        acoustic_end_sample=345600,
+        dropped=True,
+        drop_reason="trim",
+    )
+    graph = models.WordGraph(
+        duration_samples=plan.media.duration_samples,
+        words=[dropped],
+        clips=[],
+    )
+    audio = np.zeros(verify.VERIFY_SAMPLE_RATE * 20, dtype=np.float32)
+    model = _FakeVerifyModel()
+    summary = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        tmp_path,
+        model_factory=lambda _size, *, device, compute_type: model,
+    )
+    assert summary.incremental_chunks_transcribed == 1
+    assert len(model.calls) == 1
+    assert model.calls[0].size == pytest.approx(3.0 * verify.VERIFY_SAMPLE_RATE, abs=1)
+
+
+def test_run_read_only_verify_full_verify_splits_25s_chunks(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(tmp_path, [(0, 1800)], total_frames=1800)
+    graph = _empty_graph(plan)
+    audio = np.zeros(verify.VERIFY_SAMPLE_RATE * 60, dtype=np.float32)
+    model = _FakeVerifyModel()
+    summary = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        tmp_path,
+        full_verify=True,
+        model_factory=lambda _size, *, device, compute_type: model,
+    )
+    sample_rate = verify.VERIFY_SAMPLE_RATE
+    assert [call.size for call in model.calls] == [
+        25 * sample_rate,
+        25 * sample_rate,
+        10 * sample_rate,
+    ]
+    assert summary.incremental_chunks_transcribed == 3
+
+
+def test_nle_selective_fades_apply_only_force_flags_and_xml_is_clean(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 300), (600, 900)],
+        fades=(480, 480),
+        force_fades={0: (True, True)},
+    )
+    spec = nle.build_kdenlive_spec(plan)
+    audio_track = next(track for track in spec.tracks if track.kind == "audio")
+    assert [clip.fade_in_frames for clip in audio_track.clips] == [1, 0]
+    assert [clip.fade_out_frames for clip in audio_track.clips] == [1, 0]
+    output = tmp_path / "selective.kdenlive"
+    nle.write_kdenlive(plan, output)
+    validation = nle.validate_nle_file(output, expected_clips=2)
+    assert validation.ok is True
+    root = ET.parse(output).getroot()
+    entries = nle._kdenlive_track_entries(root, audio=True)
+    assert len(entries) == 2
+    for entry in entries:
+        for filter_element in entry.findall("filter"):
+            kdenlive_id = filter_element.find("property[@name='kdenlive_id']")
+            assert kdenlive_id is None or kdenlive_id.text != "volume"
+    timeline = nle.build_base_timeline(plan)
+    BaseTimeline.model_validate(timeline.model_dump())
+
+
+def test_nle_selective_fades_clamp_short_clips(tmp_path: Path) -> None:
+    one_frame_dir = tmp_path / "one_frame"
+    one_frame_dir.mkdir()
+    one_frame = _make_plan(
+        one_frame_dir,
+        [(0, 1)],
+        total_frames=30,
+        fades=(48000, 48000),
+        force_fades={0: (True, True)},
+    )
+    one_spec = nle.build_kdenlive_spec(one_frame)
+    one_audio = next(track for track in one_spec.tracks if track.kind == "audio")
+    assert one_audio.clips[0].fade_in_frames == 0
+    assert one_audio.clips[0].fade_out_frames == 0
+    one_output = one_frame_dir / "one.kdenlive"
+    nle.write_kdenlive(one_frame, one_output)
+    nle.validate_nle_file(one_output, expected_clips=1)
+
+    two_frames_dir = tmp_path / "two_frames"
+    two_frames_dir.mkdir()
+    two_frames = _make_plan(
+        two_frames_dir,
+        [(0, 2)],
+        total_frames=30,
+        fades=(48000, 48000),
+        force_fades={0: (True, True)},
+    )
+    two_spec = nle.build_kdenlive_spec(two_frames)
+    two_audio = next(track for track in two_spec.tracks if track.kind == "audio")
+    clip = two_audio.clips[0]
+    assert clip.fade_in_frames + clip.fade_out_frames <= max(
+        0,
+        clip.duration_frames - 1,
+    )
+    two_output = two_frames_dir / "two.kdenlive"
+    nle.write_kdenlive(two_frames, two_output)
+    nle.validate_nle_file(two_output, expected_clips=1)
 
 
 def test_nle_export_validation_hard_j_cut_and_l_cut(tmp_path: Path) -> None:

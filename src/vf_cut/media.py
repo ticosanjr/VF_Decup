@@ -14,6 +14,7 @@ import threading
 import wave
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -38,20 +39,33 @@ from vf_core.nvenc import nvenc_args as _core_nvenc_args
 from vf_core.nvenc import probe_nvenc as _core_probe_nvenc
 from vf_core.workspace import write_text_atomic
 
-from .acoustic import BIN_SAMPLES_16K, compute_rms_and_hf_10ms, find_valley_midpoint
+from .acoustic import compute_rms_and_hf_10ms, find_valley_midpoint
 from .models import ANALYSIS_SAMPLE_RATE, MediaInfo
 
 FFMPEG_INSTALL_HINT = (
     "ffmpeg not found. Install it and make sure it is on PATH "
     "(Windows: winget install Gyan.FFmpeg; Linux: apt install ffmpeg)."
 )
-NORM_VERSION = "v6_mem_linear_16lufs"
-ACTIVE_LEVEL_THRESHOLD_DB = -45.0
-TARGET_ACTIVE_DBFS = -18.0
+NORM_VERSION = "v6_mem_kweighted_16lufs"
+TARGET_LUFS = -16.0
 MIN_LINEAR_GAIN_DB = -12.0
 MAX_LINEAR_GAIN_DB = 20.0
 SOFT_CLIP_THRESHOLD = 0.85
-DB_FLOOR = -80.0
+SOFT_CLIP_HEADROOM = 1.0 - SOFT_CLIP_THRESHOLD
+SILENCE_LUFS = -70.0
+SILENCE_GAIN_THRESHOLD_LUFS = -69.5
+K_WEIGHTING_FFT_SIZE = 16384
+K_WEIGHTING_WINDOW_SAMPLES = 6400
+K_WEIGHTING_HOP_SAMPLES = 1600
+K_WEIGHTING_ABSOLUTE_GATE_LUFS = -70.0
+K_WEIGHTING_RELATIVE_GATE_LU = -10.0
+K_WEIGHTING_OFFSET_DB = -0.691
+K_WEIGHTING_SHELF_F0_HZ = 1681.974450955533
+K_WEIGHTING_SHELF_GAIN_DB = 3.999843853973347
+K_WEIGHTING_SHELF_Q = 0.7071752369554196
+K_WEIGHTING_SHELF_VB_EXPONENT = 0.4996667741545416
+K_WEIGHTING_HP_F0_HZ = 38.13547087602444
+K_WEIGHTING_HP_Q = 0.5003270373238773
 
 
 class MediaError(RuntimeError):
@@ -90,11 +104,11 @@ class AnalysisAssets:
     rms_path: Path
     analysis_json: Path
     cached: bool
+    hf_rms_path: Path
     input_lufs: float = 0.0
     applied_gain_db: float = 0.0
     output_lufs: float = 0.0
     norm_version: str = NORM_VERSION
-    hf_rms_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,27 +231,131 @@ def _write_json_atomic(path: Path, payload: object) -> None:
     )
 
 
-def _level_db_from_rms(rms: float) -> float:
-    if not math.isfinite(rms) or rms <= 0.0:
-        return DB_FLOOR
-    return max(DB_FLOOR, 20.0 * math.log10(rms))
+def _k_weighting_frequency_response(
+    size: int,
+    *,
+    sample_rate: int = ANALYSIS_SAMPLE_RATE,
+) -> np.ndarray:
+    """Exact bilinear K-weighting response H(f) = H_shelf(f) * H_hp(f)."""
+    frequencies = np.fft.rfftfreq(size, d=1.0 / sample_rate)
+    z = np.exp(-2j * np.pi * frequencies / sample_rate)
+    z2 = z * z
+
+    k_shelf = math.tan(math.pi * K_WEIGHTING_SHELF_F0_HZ / sample_rate)
+    vh = 10.0 ** (K_WEIGHTING_SHELF_GAIN_DB / 20.0)
+    vb = vh ** K_WEIGHTING_SHELF_VB_EXPONENT
+    q_shelf = K_WEIGHTING_SHELF_Q
+    a0_shelf = 1.0 + k_shelf / q_shelf + k_shelf * k_shelf
+    b0_shelf = (
+        vh + vb * k_shelf / q_shelf + k_shelf * k_shelf
+    ) / a0_shelf
+    b1_shelf = 2.0 * (k_shelf * k_shelf - vh) / a0_shelf
+    b2_shelf = (
+        vh - vb * k_shelf / q_shelf + k_shelf * k_shelf
+    ) / a0_shelf
+    a1_shelf = 2.0 * (k_shelf * k_shelf - 1.0) / a0_shelf
+    a2_shelf = (
+        1.0 - k_shelf / q_shelf + k_shelf * k_shelf
+    ) / a0_shelf
+    shelf = (b0_shelf + b1_shelf * z + b2_shelf * z2) / (
+        1.0 + a1_shelf * z + a2_shelf * z2
+    )
+
+    k_hp = math.tan(math.pi * K_WEIGHTING_HP_F0_HZ / sample_rate)
+    q_hp = K_WEIGHTING_HP_Q
+    a0_hp = 1.0 + k_hp / q_hp + k_hp * k_hp
+    a1_hp = 2.0 * (k_hp * k_hp - 1.0) / a0_hp
+    a2_hp = (1.0 - k_hp / q_hp + k_hp * k_hp) / a0_hp
+    high_pass = (1.0 - 2.0 * z + z2) / (
+        1.0 + a1_hp * z + a2_hp * z2
+    )
+    return shelf * high_pass
 
 
-def _active_level_db(samples: np.ndarray) -> float:
-    """Measure active RMS over 10 ms bins above -45 dBFS, with global fallback."""
-    if samples.size == 0:
-        return DB_FLOOR
-    usable = (samples.size // BIN_SAMPLES_16K) * BIN_SAMPLES_16K
-    if usable >= BIN_SAMPLES_16K:
-        frames = samples[:usable].reshape(-1, BIN_SAMPLES_16K)
-        frame_mean_square = np.mean(frames * frames, axis=1)
-        frame_db = 10.0 * np.log10(np.maximum(frame_mean_square, 1e-16))
-        active = frame_db > ACTIVE_LEVEL_THRESHOLD_DB
-        if bool(np.any(active)):
-            active_mean_square = float(np.mean(frame_mean_square[active]))
-            return _level_db_from_rms(math.sqrt(max(active_mean_square, 0.0)))
-    global_mean_square = float(np.mean(samples * samples))
-    return _level_db_from_rms(math.sqrt(max(global_mean_square, 0.0)))
+def _apply_k_weighting_fft(
+    audio: np.ndarray,
+    *,
+    sample_rate: int = ANALYSIS_SAMPLE_RATE,
+) -> np.ndarray:
+    """Apply K-weighting by overlap-save FFT blocks of 16384 samples."""
+    data = np.asarray(audio, dtype=np.float64)
+    if data.ndim != 1:
+        raise ValueError("audio_16k must be a 1-D array")
+    size = data.size
+    if size == 0:
+        return np.empty(0, dtype=np.float64)
+    block_size = K_WEIGHTING_FFT_SIZE
+    response = _k_weighting_frequency_response(block_size, sample_rate=sample_rate)
+    overlap = block_size // 2
+    hop = block_size - overlap
+    filtered = np.empty(size, dtype=np.float64)
+    position = 0
+    while position < size:
+        block = np.zeros(block_size, dtype=np.float64)
+        source_start = position - overlap
+        copy_start = max(0, source_start)
+        copy_end = min(size, position + hop)
+        if copy_end > copy_start:
+            block[
+                copy_start - source_start : copy_end - source_start
+            ] = data[copy_start:copy_end]
+        spectrum = np.fft.rfft(block) * response
+        convolved = np.fft.irfft(spectrum, n=block_size)
+        valid = min(hop, size - position)
+        filtered[position : position + valid] = convolved[
+            overlap : overlap + valid
+        ]
+        position += hop
+    return filtered
+
+
+def measure_k_weighted_lufs_16k(audio_16k: np.ndarray) -> float:
+    """Measure ITU-R BS.1770-4 integrated K-weighted loudness in LUFS."""
+    audio = np.asarray(audio_16k, dtype=np.float64)
+    if audio.ndim != 1:
+        raise ValueError("audio_16k must be a 1-D array")
+    if audio.size == 0:
+        return SILENCE_LUFS
+    if not bool(np.all(np.isfinite(audio))):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    if float(np.max(np.abs(audio))) <= 1e-12:
+        return SILENCE_LUFS
+    weighted = _apply_k_weighting_fft(audio)
+    if audio.size < K_WEIGHTING_WINDOW_SAMPLES:
+        mean_square = float(np.mean(weighted * weighted))
+        if not math.isfinite(mean_square) or mean_square <= 0.0:
+            return SILENCE_LUFS
+        loudness = K_WEIGHTING_OFFSET_DB + 10.0 * math.log10(mean_square)
+        return max(SILENCE_LUFS, float(loudness))
+
+    energy = np.concatenate(([0.0], np.cumsum(weighted * weighted)))
+    starts = np.arange(
+        0,
+        audio.size - K_WEIGHTING_WINDOW_SAMPLES + 1,
+        K_WEIGHTING_HOP_SAMPLES,
+    )
+    block_power = (
+        energy[starts + K_WEIGHTING_WINDOW_SAMPLES] - energy[starts]
+    ) / float(K_WEIGHTING_WINDOW_SAMPLES)
+    positive = np.maximum(block_power, 1e-20)
+    block_loudness = K_WEIGHTING_OFFSET_DB + 10.0 * np.log10(positive)
+    absolute_mask = block_loudness > K_WEIGHTING_ABSOLUTE_GATE_LUFS
+    if not bool(np.any(absolute_mask)):
+        return SILENCE_LUFS
+    absolute_mean = float(np.mean(block_power[absolute_mask]))
+    relative_threshold = (
+        K_WEIGHTING_OFFSET_DB
+        + 10.0 * math.log10(max(absolute_mean, 1e-20))
+        + K_WEIGHTING_RELATIVE_GATE_LU
+    )
+    relative_mask = absolute_mask & (block_loudness > relative_threshold)
+    if not bool(np.any(relative_mask)):
+        return SILENCE_LUFS
+    gated_mean = float(np.mean(block_power[relative_mask]))
+    integrated = K_WEIGHTING_OFFSET_DB + 10.0 * math.log10(
+        max(gated_mean, 1e-20)
+    )
+    return max(SILENCE_LUFS, float(integrated))
 
 
 def _soft_clip(samples: np.ndarray) -> np.ndarray:
@@ -245,9 +363,10 @@ def _soft_clip(samples: np.ndarray) -> np.ndarray:
     magnitude = np.abs(output)
     mask = magnitude > SOFT_CLIP_THRESHOLD
     if bool(np.any(mask)):
-        headroom = 1.0 - SOFT_CLIP_THRESHOLD
         excess = magnitude[mask] - SOFT_CLIP_THRESHOLD
-        compressed = SOFT_CLIP_THRESHOLD + headroom * np.tanh(excess / headroom)
+        compressed = SOFT_CLIP_THRESHOLD + SOFT_CLIP_HEADROOM * np.tanh(
+            excess / SOFT_CLIP_HEADROOM
+        )
         output[mask] = np.sign(samples[mask]) * compressed
     return output
 
@@ -255,37 +374,45 @@ def _soft_clip(samples: np.ndarray) -> np.ndarray:
 def normalize_audio_linear_mem(
     audio_16k: np.ndarray,
     *,
-    target_dbfs: float = TARGET_ACTIVE_DBFS,
+    target_lufs: float = TARGET_LUFS,
 ) -> tuple[np.ndarray, float, float, float]:
-    """Apply a constant linear gain and soft-clip in memory (no FFmpeg)."""
+    """Apply constant K-weighted linear gain and a tanh soft limiter in memory."""
     audio = np.asarray(audio_16k, dtype=np.float64)
     if audio.ndim != 1:
         raise ValueError("audio_16k must be a 1-D array")
     if audio.size == 0:
-        return np.empty(0, dtype=np.float32), DB_FLOOR, 0.0, DB_FLOOR
-
+        return (
+            np.empty(0, dtype=np.float32),
+            SILENCE_LUFS,
+            0.0,
+            SILENCE_LUFS,
+        )
+    if not bool(np.all(np.isfinite(audio))):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.max(np.abs(audio)))
-    if not math.isfinite(peak) or peak <= 1e-12:
+    if peak <= 1e-12:
         return (
             np.zeros(audio.shape, dtype=np.float32),
-            DB_FLOOR,
+            SILENCE_LUFS,
             0.0,
-            DB_FLOOR,
+            SILENCE_LUFS,
         )
-
-    input_db = _active_level_db(audio)
-    gain_db = max(
-        MIN_LINEAR_GAIN_DB,
-        min(MAX_LINEAR_GAIN_DB, float(target_dbfs) - input_db),
-    )
+    input_lufs = measure_k_weighted_lufs_16k(audio)
+    if input_lufs <= SILENCE_GAIN_THRESHOLD_LUFS:
+        gain_db = 0.0
+    else:
+        gain_db = max(
+            MIN_LINEAR_GAIN_DB,
+            min(MAX_LINEAR_GAIN_DB, float(target_lufs) - input_lufs),
+        )
     boosted = audio * (10.0 ** (gain_db / 20.0))
     output = _soft_clip(boosted)
-    output_db = _active_level_db(output)
+    output_lufs = measure_k_weighted_lufs_16k(output)
     return (
         np.ascontiguousarray(output, dtype=np.float32),
-        float(input_db),
+        float(input_lufs),
         float(gain_db),
-        float(output_db),
+        float(output_lufs),
     )
 
 
@@ -545,6 +672,34 @@ def _as_int(value: object, default: int = 0) -> int:
         return default
 
 
+def _frame_rate_text(value: object) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _parse_frame_rate(raw: str) -> float | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        rate = Fraction(text)
+    except (ValueError, ZeroDivisionError):
+        return None
+    if rate <= 0:
+        return None
+    value = float(rate)
+    return value if math.isfinite(value) else None
+
+
+def _detect_vfr(r_frame_rate: str, avg_frame_rate: str) -> bool:
+    nominal = _parse_frame_rate(r_frame_rate)
+    average = _parse_frame_rate(avg_frame_rate)
+    if nominal is None or average is None:
+        return False
+    return abs(nominal - average) / max(nominal, average) > 0.01
+
+
 def _audio_duration_samples(
     audio: dict[str, object] | None,
     sample_rate: int,
@@ -720,6 +875,8 @@ def probe_media(path: str | Path) -> MediaInfo:
     if not core_probe.has_video or core_probe.width <= 0 or core_probe.height <= 0:
         raise MediaError(f"no video stream found in {source}")
     video, audio = _probe_stream_extras(source, core_probe)
+    r_frame_rate = _frame_rate_text(video.get("r_frame_rate"))
+    avg_frame_rate = _frame_rate_text(video.get("avg_frame_rate"))
     sample_rate = core_probe.sample_rate or 48000
     audio_samples = _audio_duration_samples(audio, sample_rate)
     return MediaInfo(
@@ -752,6 +909,9 @@ def probe_media(path: str | Path) -> MediaInfo:
             if audio is not None
             else 0.0
         ),
+        is_vfr=_detect_vfr(r_frame_rate, avg_frame_rate),
+        r_frame_rate=r_frame_rate,
+        avg_frame_rate=avg_frame_rate,
     )
 
 

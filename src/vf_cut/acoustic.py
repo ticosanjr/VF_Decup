@@ -203,40 +203,66 @@ def find_valley_midpoint(
     )
 
 
+FRICATIVE_ENDINGS = ("s", "z", "x", "f", "v", "r", "ch", "sh", "th")
+VAD_LEFT_MIN_PROB = 0.35
+VAD_RIGHT_MIN_PROB = 0.25
+
+
+def _envelope_active_db(rms_db: np.ndarray, bin_index: int, threshold: float) -> bool:
+    if bin_index < 0 or bin_index >= rms_db.size:
+        return False
+    value = float(rms_db[bin_index])
+    return bool(np.isfinite(value) and value > threshold)
+
+
+def _vad_at_least(vad: np.ndarray | None, bin_index: int, minimum: float) -> bool:
+    if vad is None or bin_index < 0 or bin_index >= vad.size:
+        return False
+    value = float(vad[bin_index])
+    return bool(np.isfinite(value) and value >= minimum)
+
+
+def _ends_with_fricative(word: WordNode) -> bool:
+    normalized = (word.norm_text or word.text).strip().lower()
+    normalized = normalized.strip(".,!?;:\"'()[]{}")
+    return normalized.endswith(FRICATIVE_ENDINGS)
+
+
 def expand_word_acoustic_bounds(
     words: Sequence[WordNode],
     rms_db_10ms: np.ndarray,
     hf_rms_db_10ms: np.ndarray,
     *,
+    vad_probs_10ms: np.ndarray | None = None,
     noise_floor_db: float,
     hf_noise_floor_db: float,
     media_samples: int,
     max_expand_left_ms: int = 80,
     max_expand_right_ms: int = 160,
 ) -> list[WordNode]:
-    """Expand phonetic word bounds over active broadband or fricative bins."""
+    """Expand word bounds with an anti-breath left edge and fricative right edge.
+
+    The left edge only follows active broadband RMS and, when VAD probabilities
+    are provided, requires speech probability >= 0.35. Fricative-band energy is
+    never used to expand the left edge. The right edge follows broadband RMS or
+    active fricative-band energy when the normalized word ends in a fricative /
+    sibilant (or VAD confirms speech), preserving weak trailing ``/s/`` sounds
+    while avoiding breath/noise tails in non-fricative words.
+    """
     rms = np.asarray(rms_db_10ms, dtype=np.float64)
     hf_rms = np.asarray(hf_rms_db_10ms, dtype=np.float64)
     if rms.ndim != 1:
         raise ValueError("rms_db_10ms must be a 1-D array")
     if hf_rms.ndim != 1:
         raise ValueError("hf_rms_db_10ms must be a 1-D array")
+    vad: np.ndarray | None = None
+    if vad_probs_10ms is not None:
+        vad = np.asarray(vad_probs_10ms, dtype=np.float64)
+        if vad.ndim != 1:
+            raise ValueError("vad_probs_10ms must be a 1-D array")
 
     rms_threshold = float(noise_floor_db) + RMS_ACTIVE_MARGIN_DB
     hf_threshold = float(hf_noise_floor_db) + HF_ACTIVE_MARGIN_DB
-
-    def active(bin_index: int) -> bool:
-        if bin_index < 0:
-            return False
-        if bin_index < rms.size:
-            value = float(rms[bin_index])
-            if np.isfinite(value) and value > rms_threshold:
-                return True
-        if bin_index < hf_rms.size:
-            value = float(hf_rms[bin_index])
-            if np.isfinite(value) and value > hf_threshold:
-                return True
-        return False
 
     left_limit_bins = max(0, int(max_expand_left_ms) // 10)
     right_limit_bins = max(0, int(max_expand_right_ms) // 10)
@@ -248,6 +274,7 @@ def expand_word_acoustic_bounds(
     for index, word in enumerate(words):
         start = int(word.phonetic_start_sample)
         end = int(word.phonetic_end_sample)
+        fricative_ending = _ends_with_fricative(word)
 
         left_floor = max(0, start - max_left_samples)
         if index > 0:
@@ -263,9 +290,11 @@ def expand_word_acoustic_bounds(
 
         cursor = start
         used = 0
-        while used < left_limit_bins and cursor > 0:
+        while used < left_limit_bins and cursor > left_floor:
             bin_index = (cursor - 1) // BIN_SAMPLES_48K
-            if not active(bin_index):
+            if not _envelope_active_db(rms, bin_index, rms_threshold):
+                break
+            if vad is not None and not _vad_at_least(vad, bin_index, VAD_LEFT_MIN_PROB):
                 break
             candidate = max(bin_index * BIN_SAMPLES_48K, left_floor)
             if candidate >= cursor:
@@ -276,9 +305,16 @@ def expand_word_acoustic_bounds(
 
         cursor = end
         used = 0
-        while used < right_limit_bins:
+        while used < right_limit_bins and cursor < right_ceiling:
             bin_index = cursor // BIN_SAMPLES_48K
-            if not active(bin_index):
+            right_active = _envelope_active_db(rms, bin_index, rms_threshold) or (
+                _envelope_active_db(hf_rms, bin_index, hf_threshold)
+                and (
+                    fricative_ending
+                    or _vad_at_least(vad, bin_index, VAD_RIGHT_MIN_PROB)
+                )
+            )
+            if not right_active:
                 break
             candidate = min((bin_index + 1) * BIN_SAMPLES_48K, right_ceiling)
             if candidate <= cursor:

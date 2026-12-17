@@ -19,6 +19,7 @@ from uuid import uuid4
 import numpy as np
 
 from .models import ANALYSIS_SAMPLE_RATE, SAMPLE_RATE, WordNode
+from .phonetics import normalize_word_for_mms
 
 ALIGNER_BACKEND = "mms_fa"
 ALIGNER_CACHE_VERSION = "6.0"
@@ -26,7 +27,8 @@ ALIGN_WINDOW_MAX_SEC = 60.0
 MIN_ALIGN_CONFIDENCE = 0.25
 ALIGN_PAD_SEC = 0.25
 ALIGNER_SAMPLE_RATE = ANALYSIS_SAMPLE_RATE
-ANCHOR_DRIFT_MAX_SEC = 1.5
+MAX_ALIGN_DRIFT_SEC = 1.5
+ANCHOR_DRIFT_MAX_SEC = MAX_ALIGN_DRIFT_SEC
 MMS_TOKEN_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyz'*"
 )
@@ -81,10 +83,7 @@ def aligner_status() -> dict[str, object]:
     return result
 
 
-def unload_aligner_models() -> None:
-    """Drop cached aligner bundles and release CUDA memory when available."""
-    _BUNDLE_CACHE.clear()
-    gc.collect()
+def _empty_cuda_cache() -> None:
     try:
         import torch
     except ImportError:
@@ -98,204 +97,25 @@ def unload_aligner_models() -> None:
             return
 
 
-def _number_pt(value: int) -> str:
-    digits = (
-        "zero",
-        "um",
-        "dois",
-        "tres",
-        "quatro",
-        "cinco",
-        "seis",
-        "sete",
-        "oito",
-        "nove",
-        "dez",
-        "onze",
-        "doze",
-        "treze",
-        "quatorze",
-        "quinze",
-        "dezesseis",
-        "dezessete",
-        "dezoito",
-        "dezenove",
+def unload_aligner_models() -> None:
+    """Drop cached aligner bundles and release CUDA memory when available."""
+    _BUNDLE_CACHE.clear()
+    gc.collect()
+    _empty_cuda_cache()
+
+
+def _is_cuda_oom(error: str | None) -> bool:
+    if not error:
+        return False
+    text = error.lower()
+    return "out of memory" in text or (
+        "cuda" in text and ("memory" in text or "oom" in text)
     )
-    tens = {
-        2: "vinte",
-        3: "trinta",
-        4: "quarenta",
-        5: "cinquenta",
-        6: "sessenta",
-        7: "setenta",
-        8: "oitenta",
-        9: "noventa",
-    }
-    hundreds = {
-        1: "cento",
-        2: "duzentos",
-        3: "trezentos",
-        4: "quatrocentos",
-        5: "quinhentos",
-        6: "seiscentos",
-        7: "setecentos",
-        8: "oitocentos",
-        9: "novecentos",
-    }
-    if 0 <= value < 20:
-        return digits[value]
-    if value < 100:
-        ten, remainder = divmod(value, 10)
-        if remainder == 0:
-            return tens[ten]
-        return tens[ten] + "e" + digits[remainder]
-    hundred, remainder = divmod(value, 100)
-    if hundred == 1 and remainder == 0:
-        return "cem"
-    prefix = hundreds[hundred]
-    if remainder == 0:
-        return prefix
-    return prefix + "e" + _number_pt(remainder)
-
-
-def _number_en(value: int) -> str:
-    digits = (
-        "zero",
-        "one",
-        "two",
-        "three",
-        "four",
-        "five",
-        "six",
-        "seven",
-        "eight",
-        "nine",
-        "ten",
-        "eleven",
-        "twelve",
-        "thirteen",
-        "fourteen",
-        "fifteen",
-        "sixteen",
-        "seventeen",
-        "eighteen",
-        "nineteen",
-    )
-    tens = {
-        2: "twenty",
-        3: "thirty",
-        4: "forty",
-        5: "fifty",
-        6: "sixty",
-        7: "seventy",
-        8: "eighty",
-        9: "ninety",
-    }
-    if 0 <= value < 20:
-        return digits[value]
-    if value < 100:
-        ten, remainder = divmod(value, 10)
-        if remainder == 0:
-            return tens[ten]
-        return tens[ten] + digits[remainder]
-    hundred, remainder = divmod(value, 100)
-    prefix = digits[hundred] + "hundred"
-    if remainder == 0:
-        return prefix
-    return prefix + _number_en(remainder)
-
-
-def _number_it(value: int) -> str:
-    digits = (
-        "zero",
-        "uno",
-        "due",
-        "tre",
-        "quattro",
-        "cinque",
-        "sei",
-        "sette",
-        "otto",
-        "nove",
-        "dieci",
-        "undici",
-        "dodici",
-        "tredici",
-        "quattordici",
-        "quindici",
-        "sedici",
-        "diciassette",
-        "diciotto",
-        "diciannove",
-    )
-    tens = {
-        2: "venti",
-        3: "trenta",
-        4: "quaranta",
-        5: "cinquanta",
-        6: "sessanta",
-        7: "settanta",
-        8: "ottanta",
-        9: "novanta",
-    }
-    if 0 <= value < 20:
-        return digits[value]
-    if value < 100:
-        ten, remainder = divmod(value, 10)
-        prefix = tens[ten]
-        if remainder == 0:
-            return prefix
-        if remainder in (1, 8):
-            prefix = prefix[:-1]
-        return prefix + digits[remainder]
-    hundred, remainder = divmod(value, 100)
-    prefix = "cento" if hundred == 1 else digits[hundred] + "cento"
-    if remainder == 0:
-        return prefix
-    return prefix + _number_it(remainder)
-
-
-def _number_to_words(value: int, language: str) -> str:
-    converter = {
-        "pt": _number_pt,
-        "en": _number_en,
-        "it": _number_it,
-    }.get(language, _number_pt)
-    if 0 <= value <= 999:
-        return converter(value)
-    return "".join(converter(int(digit)) for digit in str(value))
 
 
 def normalize_token_for_mms(text: str, language: str = "pt") -> str:
-    """Normalize a token to MMS_FA's ASCII lowercase character dictionary."""
-    lang = (language or "pt").lower()[:2]
-    folded = unicodedata.normalize("NFKD", str(text).casefold())
-    folded = "".join(
-        character
-        for character in folded
-        if not unicodedata.combining(character)
-    )
-    parts: list[str] = []
-    index = 0
-    while index < len(folded):
-        character = folded[index]
-        if character.isdigit():
-            end = index
-            while end < len(folded) and folded[end].isdigit():
-                end += 1
-            digits = folded[index:end]
-            try:
-                number = int(digits)
-            except ValueError:
-                index = end
-                continue
-            parts.append(_number_to_words(number, lang))
-            index = end
-            continue
-        if character in MMS_TOKEN_CHARS:
-            parts.append(character)
-        index += 1
-    return "".join(parts)
+    """Compatibility helper: phonetics normalization without word spaces."""
+    return normalize_word_for_mms(text, language).replace(" ", "")
 
 
 def _fold_ascii(text: str) -> str:
@@ -496,7 +316,7 @@ def _forward_emissions(
             import torch
 
             tensor = torch.from_numpy(waveform).unsqueeze(0)
-            target = _model_device(model) or device
+            target = device or _model_device(model)
             if target:
                 try:
                     tensor = tensor.to(target)
@@ -604,6 +424,8 @@ def _tokenize_word(
     ids: list[int] = []
     if vocab is not None:
         for character in normalized:
+            if character.isspace():
+                continue
             token_id = vocab.get(character)
             if token_id is None:
                 token_id = vocab.get(character.upper())
@@ -612,10 +434,13 @@ def _tokenize_word(
                     ids.append(int(token_id))
         return ids
     if tokenize_fn is not None:
+        compact = normalized.replace(" ", "")
+        if not compact:
+            return []
         try:
-            raw = tokenize_fn(normalized)
+            raw = tokenize_fn(compact)
         except TypeError:
-            raw = tokenize_fn([normalized])
+            raw = tokenize_fn([compact])
         return [
             token_id
             for token_id in _flatten_ids(raw)
@@ -895,14 +720,8 @@ def _read_cache(path: Path, signature: str) -> list[WordNode] | None:
         return None
 
 
-def _write_cache(path: Path, signature: str, words: Sequence[WordNode]) -> None:
+def _write_json_atomic(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "version": ALIGNER_CACHE_VERSION,
-        "backend": ALIGNER_BACKEND,
-        "signature": signature,
-        "words": [word.model_dump(mode="json") for word in words],
-    }
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
         temporary.write_text(
@@ -912,6 +731,43 @@ def _write_cache(path: Path, signature: str, words: Sequence[WordNode]) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _write_cache(path: Path, signature: str, words: Sequence[WordNode]) -> None:
+    _write_json_atomic(
+        path,
+        {
+            "version": ALIGNER_CACHE_VERSION,
+            "backend": ALIGNER_BACKEND,
+            "signature": signature,
+            "words": [word.model_dump(mode="json") for word in words],
+        },
+    )
+
+
+def _compat_entries(words: Sequence[WordNode]) -> dict[str, list[dict[str, object]]]:
+    entries: dict[str, list[dict[str, object]]] = {}
+    for word in words:
+        key = str(max(0, int(word.clip_id)))
+        entries.setdefault(key, []).append(
+            {
+                "index": int(word.word_id),
+                "text": word.text,
+                "start_sample": int(word.phonetic_start_sample),
+                "end_sample": int(word.phonetic_end_sample),
+            }
+        )
+    return entries
+
+
+def _write_compat_cache(path: Path, words: Sequence[WordNode]) -> None:
+    _write_json_atomic(
+        path,
+        {
+            "version": ALIGNER_CACHE_VERSION,
+            "entries": _compat_entries(words),
+        },
+    )
 
 
 def _align_window(
@@ -930,70 +786,78 @@ def _align_window(
     total_samples: int,
 ) -> tuple[dict[int, WordNode], str | None]:
     waveform = audio_16k[slice_start:slice_end]
-    if waveform.size == 0:
-        return {}, None
-    if all(not norm_tokens[index] for index in indices):
-        return {}, None
+    emissions: np.ndarray | None = None
+    log_probs: np.ndarray | None = None
     try:
-        emissions = _forward_emissions(bundle.model, waveform, device)
-    except Exception as exc:
-        return {}, f"{type(exc).__name__}: {exc}"
-    log_probs = _log_softmax(emissions)
-    vocab_size = log_probs.shape[1]
-    blank_id = _choose_blank_id(blank_hint, vocab, vocab_size)
-    token_ids: list[int] = []
-    per_word: dict[int, tuple[int, int]] = {}
-    for index in indices:
-        word_tokens = _tokenize_word(
-            norm_tokens[index],
-            vocab=vocab,
-            tokenize_fn=tokenize_fn,
-            blank_id=blank_id,
-            vocab_size=vocab_size,
-        )
-        start_offset = len(token_ids)
-        token_ids.extend(word_tokens)
-        per_word[index] = (start_offset, len(word_tokens))
-    if not token_ids:
-        return {}, None
-    aligned = _forced_align_tokens(log_probs, token_ids, blank_id)
-    if aligned is None:
-        return {}, None
-    spans, token_scores = aligned
-    frame_count = log_probs.shape[0]
-    frame_samples_16k = waveform.size / frame_count
-    drift_limit = int(round(ANCHOR_DRIFT_MAX_SEC * SAMPLE_RATE))
-    aligned_nodes: dict[int, WordNode] = {}
-    for index in indices:
-        offset, count = per_word[index]
-        if count <= 0:
-            continue
-        start_frame = spans[offset][0]
-        end_frame = spans[offset + count - 1][1]
-        start_16k = slice_start + start_frame * frame_samples_16k
-        end_16k = slice_start + end_frame * frame_samples_16k
-        aligned_start = int(round(start_16k * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
-        aligned_end = int(round(end_16k * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
-        aligned_start = max(0, min(aligned_start, max(0, total_samples - 1)))
-        aligned_end = max(aligned_start + 1, min(aligned_end, total_samples))
-        score = float(np.mean(token_scores[offset : offset + count]))
-        anchor_start, anchor_end = _anchor_bounds(words[index], total_samples)
-        drift = max(
-            abs(aligned_start - anchor_start),
-            abs(aligned_end - anchor_end),
-        )
-        if score < MIN_ALIGN_CONFIDENCE or drift > drift_limit:
-            continue
-        aligned_nodes[index] = _word_to_node(
-            words[index],
-            index,
-            norm_text=norm_tokens[index],
-            start_sample=aligned_start,
-            end_sample=aligned_end,
-            align_score=score,
-            align_source="mms",
-        )
-    return aligned_nodes, None
+        if waveform.size == 0:
+            return {}, None
+        if all(not norm_tokens[index] for index in indices):
+            return {}, None
+        try:
+            emissions = _forward_emissions(bundle.model, waveform, device)
+        except Exception as exc:
+            return {}, f"{type(exc).__name__}: {exc}"
+        log_probs = _log_softmax(emissions)
+        vocab_size = log_probs.shape[1]
+        blank_id = _choose_blank_id(blank_hint, vocab, vocab_size)
+        token_ids: list[int] = []
+        per_word: dict[int, tuple[int, int]] = {}
+        for index in indices:
+            word_tokens = _tokenize_word(
+                norm_tokens[index],
+                vocab=vocab,
+                tokenize_fn=tokenize_fn,
+                blank_id=blank_id,
+                vocab_size=vocab_size,
+            )
+            start_offset = len(token_ids)
+            token_ids.extend(word_tokens)
+            per_word[index] = (start_offset, len(word_tokens))
+        if not token_ids:
+            return {}, None
+        aligned = _forced_align_tokens(log_probs, token_ids, blank_id)
+        if aligned is None:
+            return {}, None
+        spans, token_scores = aligned
+        frame_count = log_probs.shape[0]
+        frame_samples_16k = waveform.size / frame_count
+        drift_limit_samples = MAX_ALIGN_DRIFT_SEC * SAMPLE_RATE
+        aligned_nodes: dict[int, WordNode] = {}
+        for index in indices:
+            offset, count = per_word[index]
+            if count <= 0:
+                continue
+            start_frame = spans[offset][0]
+            end_frame = spans[offset + count - 1][1]
+            start_16k = slice_start + start_frame * frame_samples_16k
+            end_16k = slice_start + end_frame * frame_samples_16k
+            aligned_start = int(round(start_16k * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
+            aligned_end = int(round(end_16k * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
+            aligned_start = max(0, min(aligned_start, max(0, total_samples - 1)))
+            aligned_end = max(aligned_start + 1, min(aligned_end, total_samples))
+            score = float(np.mean(token_scores[offset : offset + count]))
+            anchor_start, anchor_end = _anchor_bounds(words[index], total_samples)
+            aligned_mid = (aligned_start + aligned_end) / 2.0
+            whisper_mid = (anchor_start + anchor_end) / 2.0
+            if (
+                score < MIN_ALIGN_CONFIDENCE
+                or abs(aligned_mid - whisper_mid) > drift_limit_samples
+            ):
+                continue
+            aligned_nodes[index] = _word_to_node(
+                words[index],
+                index,
+                norm_text=norm_tokens[index],
+                start_sample=aligned_start,
+                end_sample=aligned_end,
+                align_score=score,
+                align_source="mms",
+            )
+        return aligned_nodes, None
+    finally:
+        del waveform, emissions, log_probs
+        if str(device).lower().startswith("cuda"):
+            _empty_cuda_cache()
 
 
 def align_words_global(
@@ -1014,7 +878,8 @@ def align_words_global(
         raise ValueError("audio_16k must be one-dimensional")
     total_samples = int(round(audio.size * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
     signature = _cache_signature(word_list, audio, language)
-    cache_path = (Path(work_dir) / "aligned_words.json") if work_dir is not None else None
+    work = Path(work_dir) if work_dir is not None else None
+    cache_path = (work / "mms_aligned_words.json") if work is not None else None
     if cache_path is not None:
         cached = _read_cache(cache_path, signature)
         if cached is not None:
@@ -1033,12 +898,13 @@ def align_words_global(
 
     vocab, tokenize_fn, blank_hint = _resolve_tokenizer(bundle)
     norm_tokens = [
-        normalize_token_for_mms(str(_attribute(word, "text", "") or ""), language)
+        normalize_word_for_mms(str(_attribute(word, "text", "") or ""), language)
         for word in word_list
     ]
     windows = _group_windows(word_list, int(audio.size), total_samples)
     aligned_by_index: dict[int, WordNode] = {}
     last_error: str | None = None
+    active_device = target_device
     for indices, slice_start, slice_end in windows:
         window_aligned, error = _align_window(
             word_list,
@@ -1051,9 +917,29 @@ def align_words_global(
             vocab=vocab,
             tokenize_fn=tokenize_fn,
             blank_hint=blank_hint,
-            device=target_device,
+            device=active_device,
             total_samples=total_samples,
         )
+        if (
+            error is not None
+            and active_device.lower().startswith("cuda")
+            and _is_cuda_oom(error)
+        ):
+            active_device = "cpu"
+            window_aligned, error = _align_window(
+                word_list,
+                indices,
+                norm_tokens,
+                audio_16k=audio,
+                slice_start=slice_start,
+                slice_end=slice_end,
+                bundle=bundle,
+                vocab=vocab,
+                tokenize_fn=tokenize_fn,
+                blank_hint=blank_hint,
+                device="cpu",
+                total_samples=total_samples,
+            )
         if error is not None:
             last_error = error
         aligned_by_index.update(window_aligned)
@@ -1103,8 +989,9 @@ def align_words_global(
         )
         previous_end = end
 
-    if cache_path is not None:
-        _write_cache(cache_path, signature, monotonic_nodes)
+    if work is not None:
+        _write_cache(work / "mms_aligned_words.json", signature, monotonic_nodes)
+        _write_compat_cache(work / "aligned_words.json", monotonic_nodes)
     return monotonic_nodes, last_error
 
 

@@ -12,7 +12,11 @@ from typing import Any
 import numpy as np
 
 from . import reports, verify
-from .acoustic import BIN_SAMPLES_48K, snap_coarticulation_cut
+from .acoustic import (
+    BIN_SAMPLES_48K,
+    estimate_noise_floor_db,
+    snap_coarticulation_cut,
+)
 from .graph import (
     STOPWORDS,
     STUTTER_STOPLIST,
@@ -64,19 +68,48 @@ class PlannerError(RuntimeError):
 
 
 @dataclass
+class _NonSpeechUnit:
+    clip_id: int
+    start_sample: int
+    end_sample: int
+    peak_db: float = -20.0
+    dropped: bool = False
+    drop_reason: str | None = None
+
+    @property
+    def acoustic_start_sample(self) -> int:
+        return self.start_sample
+
+    @property
+    def acoustic_end_sample(self) -> int:
+        return self.end_sample
+
+    @property
+    def is_sentence_end(self) -> bool:
+        return False
+
+    @property
+    def is_non_speech(self) -> bool:
+        return True
+
+
+@dataclass
 class _Span:
-    word_indices: list[int]
+    unit_indices: list[int]
     start_sample: int
     end_sample: int
     first_word_start_sample: int
     last_word_end_sample: int
     fade_in_samples: int = 0
     fade_out_samples: int = 0
+    forced_cut_in: bool = False
+    forced_cut_out: bool = False
 
 
 @dataclass
 class _PlannerState:
     manual_drop_ids: set[int] = field(default_factory=set)
+    manual_drop_word_ids: set[int] = field(default_factory=set)
     keep_clip_ids: set[int] = field(default_factory=set)
     confirm_drop_clip_ids: set[int] = field(default_factory=set)
     confirm_verify_clip_ids: set[int] = field(default_factory=set)
@@ -91,6 +124,16 @@ def _ms_to_samples(ms: int) -> int:
 
 def _clamp_sample(value: int, upper: int) -> int:
     return max(0, min(int(value), max(0, upper)))
+
+
+def _is_non_speech_unit(unit: object) -> bool:
+    return isinstance(unit, _NonSpeechUnit)
+
+
+def _unit_is_sentence_end(unit: object) -> bool:
+    if _is_non_speech_unit(unit):
+        return False
+    return bool(getattr(unit, "is_sentence_end", False))
 
 
 def _row_tokens(text: str) -> list[str]:
@@ -232,9 +275,12 @@ def _prepare_state(
     work: Path,
     update_mode: str,
     discard_clip_ids: Sequence[int] | None,
+    discard_word_ids: Sequence[int] | None = None,
     confirm_keep_clip_ids: Sequence[int] | None,
     add_discard_clip_ids: Sequence[int],
     remove_discard_clip_ids: Sequence[int],
+    add_discard_word_ids: Sequence[int] = (),
+    remove_discard_word_ids: Sequence[int] = (),
     add_confirm_keep_clip_ids: Sequence[int],
     confirm_drop_clip_ids: Sequence[int] | None,
     add_confirm_drop_clip_ids: Sequence[int],
@@ -251,6 +297,7 @@ def _prepare_state(
     state = _PlannerState()
     if previous is not None:
         state.manual_drop_ids.update(previous.dropped_clip_ids)
+        state.manual_drop_word_ids.update(previous.dropped_word_ids)
         state.keep_clip_ids.update(previous.confirmed_keep_clip_ids)
         state.confirm_drop_clip_ids.update(previous.confirm_drop_clip_ids)
         state.confirm_verify_clip_ids.update(previous.confirm_verify_clip_ids)
@@ -266,6 +313,9 @@ def _prepare_state(
         ]
     else:
         state.manual_drop_ids.update(int(item) for item in (discard_clip_ids or ()))
+        state.manual_drop_word_ids.update(
+            int(item) for item in (discard_word_ids or ())
+        )
         state.keep_clip_ids.update(int(item) for item in (confirm_keep_clip_ids or ()))
         state.confirm_drop_clip_ids.update(
             int(item) for item in (confirm_drop_clip_ids or ())
@@ -278,12 +328,19 @@ def _prepare_state(
 
     if update_mode == "merge":
         state.manual_drop_ids.update(int(item) for item in (discard_clip_ids or ()))
+        state.manual_drop_word_ids.update(
+            int(item) for item in (discard_word_ids or ())
+        )
         if trim_clips:
             state.trims = _upsert_trims(state.trims, trim_clips)
         if discard_ranges:
             state.discard_ranges.extend(discard_ranges)
     state.manual_drop_ids.update(int(item) for item in add_discard_clip_ids)
     state.manual_drop_ids.difference_update(int(item) for item in remove_discard_clip_ids)
+    state.manual_drop_word_ids.update(int(item) for item in add_discard_word_ids)
+    state.manual_drop_word_ids.difference_update(
+        int(item) for item in remove_discard_word_ids
+    )
     state.keep_clip_ids.update(int(item) for item in add_confirm_keep_clip_ids)
     state.confirm_drop_clip_ids.update(int(item) for item in add_confirm_drop_clip_ids)
     state.confirm_verify_clip_ids.update(
@@ -494,30 +551,33 @@ def _auto_drop_retakes(
 
 def _mark_span_edges(
     *,
-    first_word: WordNode,
-    last_word: WordNode,
-    dropped_before: Sequence[WordNode],
-    dropped_after: Sequence[WordNode],
+    first_unit: Any,
+    last_unit: Any,
+    dropped_before: Sequence[Any],
+    dropped_after: Sequence[Any],
     edge_guard: int,
     crossfade_ms: int,
     rms: np.ndarray,
     media_samples: int,
-) -> tuple[int, int, int, int]:
+) -> tuple[int, int, int, int, bool, bool]:
     crossfade = _ms_to_samples(crossfade_ms)
-    left_ext = min(edge_guard, max(0, first_word.acoustic_start_sample))
+    left_ext = min(edge_guard, max(0, first_unit.acoustic_start_sample))
     fade_in = 0
+    forced_in = False
     if dropped_before:
         previous_dropped = max(
             dropped_before,
             key=lambda item: item.acoustic_end_sample,
         )
-        room = max(0, first_word.acoustic_start_sample - previous_dropped.acoustic_end_sample)
-        left_ext = min(edge_guard, room)
-        gap = first_word.acoustic_start_sample - previous_dropped.acoustic_end_sample
+        gap = (
+            first_unit.acoustic_start_sample
+            - previous_dropped.acoustic_end_sample
+        )
+        left_ext = min(edge_guard, max(0, gap))
         if gap < FRAME_THIRTY_MS_SAMPLES:
             min_sample = max(0, previous_dropped.acoustic_end_sample)
-            max_sample = first_word.acoustic_start_sample
-            target = first_word.acoustic_start_sample - left_ext
+            max_sample = first_unit.acoustic_start_sample
+            target = first_unit.acoustic_start_sample - left_ext
             if max_sample > min_sample:
                 target = max(min_sample, min(target, max_sample))
                 snapped = snap_coarticulation_cut(
@@ -527,29 +587,36 @@ def _mark_span_edges(
                     min_sample=min_sample,
                     max_sample=max_sample,
                 )
-                left_ext = max(0, first_word.acoustic_start_sample - snapped)
+                left_ext = max(0, first_unit.acoustic_start_sample - snapped)
             fade_in = max(crossfade, _ms_to_samples(COARTICULATION_FADE_MIN_MS))
+            forced_in = True
         else:
             fade_in = 0
     start_sample = _clamp_sample(
-        first_word.acoustic_start_sample - left_ext,
+        first_unit.acoustic_start_sample - left_ext,
         media_samples,
     )
 
-    right_ext = min(edge_guard, max(0, media_samples - last_word.acoustic_end_sample))
+    right_ext = min(
+        edge_guard,
+        max(0, media_samples - last_unit.acoustic_end_sample),
+    )
     fade_out = 0
+    forced_out = False
     if dropped_after:
         following_dropped = min(
             dropped_after,
             key=lambda item: item.acoustic_start_sample,
         )
-        room = max(0, following_dropped.acoustic_start_sample - last_word.acoustic_end_sample)
-        right_ext = min(edge_guard, room)
-        gap = following_dropped.acoustic_start_sample - last_word.acoustic_end_sample
+        gap = (
+            following_dropped.acoustic_start_sample
+            - last_unit.acoustic_end_sample
+        )
+        right_ext = min(edge_guard, max(0, gap))
         if gap < FRAME_THIRTY_MS_SAMPLES:
-            min_sample = last_word.acoustic_end_sample
+            min_sample = last_unit.acoustic_end_sample
             max_sample = max(min_sample, following_dropped.acoustic_start_sample)
-            target = last_word.acoustic_end_sample + right_ext
+            target = last_unit.acoustic_end_sample + right_ext
             if max_sample > min_sample:
                 target = max(min_sample, min(target, max_sample))
                 snapped = snap_coarticulation_cut(
@@ -559,29 +626,33 @@ def _mark_span_edges(
                     min_sample=min_sample,
                     max_sample=max_sample,
                 )
-                right_ext = max(0, snapped - last_word.acoustic_end_sample)
-            fade_out = max(crossfade, _ms_to_samples(COARTICULATION_FADE_MIN_MS))
+                right_ext = max(0, snapped - last_unit.acoustic_end_sample)
+            fade_out = max(
+                crossfade,
+                _ms_to_samples(COARTICULATION_FADE_MIN_MS),
+            )
+            forced_out = True
         else:
             fade_out = 0
     end_sample = _clamp_sample(
-        max(start_sample + 1, last_word.acoustic_end_sample + right_ext),
+        max(start_sample + 1, last_unit.acoustic_end_sample + right_ext),
         media_samples,
     )
-    return start_sample, end_sample, fade_in, fade_out
+    return start_sample, end_sample, fade_in, fade_out, forced_in, forced_out
 
 
 def _build_spans(
-    word_nodes: Sequence[WordNode],
+    units: Sequence[Any],
     *,
     spacing: Any,
     rms: np.ndarray,
     media_samples: int,
 ) -> list[_Span]:
     kept_indices = [
-        index for index, word in enumerate(word_nodes) if not word.dropped
+        index for index, unit in enumerate(units) if not unit.dropped
     ]
     if not kept_indices:
-        raise PlannerError("no kept words after discards")
+        raise PlannerError("no kept units after discards")
     edge_guard = _ms_to_samples(spacing.edge_guard_ms)
     min_cut = _ms_to_samples(spacing.min_cut_silence_ms)
     word_min_cut = _ms_to_samples(spacing.word_gap_ms)
@@ -589,15 +660,15 @@ def _build_spans(
     crossfade_ms = int(spacing.crossfade_ms)
 
     first_index = kept_indices[0]
-    first_word = word_nodes[first_index]
+    first_unit = units[first_index]
     leading_dropped = [
-        word_nodes[index]
+        units[index]
         for index in range(0, first_index)
-        if word_nodes[index].dropped
+        if units[index].dropped
     ]
-    span_start, _unused_end, fade_in, _unused_out = _mark_span_edges(
-        first_word=first_word,
-        last_word=first_word,
+    span_start, _unused_end, fade_in, _unused_out, forced_in, _ = _mark_span_edges(
+        first_unit=first_unit,
+        last_unit=first_unit,
         dropped_before=leading_dropped,
         dropped_after=(),
         edge_guard=edge_guard,
@@ -608,6 +679,7 @@ def _build_spans(
     current_indices = [first_index]
     current_start = span_start
     current_fade_in = fade_in
+    current_forced_in = forced_in
     spans: list[_Span] = []
 
     for previous_index, current_index in zip(
@@ -615,35 +687,49 @@ def _build_spans(
         kept_indices[1:],
         strict=False,
     ):
-        previous_word = word_nodes[previous_index]
-        current_word = word_nodes[current_index]
+        previous_unit = units[previous_index]
+        current_unit = units[current_index]
         between = [
-            word_nodes[index]
+            units[index]
             for index in range(previous_index + 1, current_index)
-            if word_nodes[index].dropped
+            if units[index].dropped
         ]
-        raw_gap = current_word.acoustic_start_sample - previous_word.acoustic_end_sample
+        previous_end = int(previous_unit.acoustic_end_sample)
+        current_start_sample = int(current_unit.acoustic_start_sample)
+        raw_gap = current_start_sample - previous_end
         should_break = bool(between) or raw_gap >= min_cut
         if not should_break:
             current_indices.append(current_index)
             continue
 
         target_gap = (
-            sentence_min_cut if previous_word.is_sentence_end else word_min_cut
+            sentence_min_cut
+            if (
+                _unit_is_sentence_end(previous_unit)
+                or _is_non_speech_unit(previous_unit)
+                or _is_non_speech_unit(current_unit)
+            )
+            else word_min_cut
         )
         half = target_gap // 2
         desired_left = max(edge_guard, half)
         desired_right = max(edge_guard, target_gap - half)
         if between:
-            first_dropped = min(between, key=lambda item: item.acoustic_start_sample)
-            last_dropped = max(between, key=lambda item: item.acoustic_end_sample)
+            first_dropped = min(
+                between,
+                key=lambda item: item.acoustic_start_sample,
+            )
+            last_dropped = max(
+                between,
+                key=lambda item: item.acoustic_end_sample,
+            )
             available_right = max(
                 0,
-                first_dropped.acoustic_start_sample - previous_word.acoustic_end_sample,
+                int(first_dropped.acoustic_start_sample) - previous_end,
             )
             available_left = max(
                 0,
-                current_word.acoustic_start_sample - last_dropped.acoustic_end_sample,
+                current_start_sample - int(last_dropped.acoustic_end_sample),
             )
         else:
             available_right = max(0, raw_gap)
@@ -654,17 +740,29 @@ def _build_spans(
             left_ext = min(left_ext, max(0, raw_gap))
             right_ext = max(0, min(right_ext, max(0, raw_gap) - left_ext))
         left_fade = _ms_to_samples(crossfade_ms)
-        right_fade = left_fade
+        right_fade = _ms_to_samples(crossfade_ms)
+        forced_out = False
+        forced_in_next = False
         if between:
-            first_dropped = min(between, key=lambda item: item.acoustic_start_sample)
-            last_dropped = max(between, key=lambda item: item.acoustic_end_sample)
+            first_dropped = min(
+                between,
+                key=lambda item: item.acoustic_start_sample,
+            )
+            last_dropped = max(
+                between,
+                key=lambda item: item.acoustic_end_sample,
+            )
             if (
-                first_dropped.acoustic_start_sample - previous_word.acoustic_end_sample
+                int(first_dropped.acoustic_start_sample)
+                - previous_end
                 < FRAME_THIRTY_MS_SAMPLES
             ):
-                min_sample = previous_word.acoustic_end_sample
-                max_sample = max(min_sample, first_dropped.acoustic_start_sample)
-                target = previous_word.acoustic_end_sample + left_ext
+                min_sample = previous_end
+                max_sample = max(
+                    min_sample,
+                    int(first_dropped.acoustic_start_sample),
+                )
+                target = previous_end + left_ext
                 if max_sample > min_sample:
                     snapped = snap_coarticulation_cut(
                         max(min_sample, min(target, max_sample)),
@@ -673,18 +771,20 @@ def _build_spans(
                         min_sample=min_sample,
                         max_sample=max_sample,
                     )
-                    left_ext = max(0, snapped - previous_word.acoustic_end_sample)
+                    left_ext = max(0, snapped - previous_end)
                 left_fade = max(
                     left_fade,
                     _ms_to_samples(COARTICULATION_FADE_MIN_MS),
                 )
+                forced_out = True
             if (
-                current_word.acoustic_start_sample - last_dropped.acoustic_end_sample
+                current_start_sample
+                - int(last_dropped.acoustic_end_sample)
                 < FRAME_THIRTY_MS_SAMPLES
             ):
-                min_sample = max(0, last_dropped.acoustic_end_sample)
-                max_sample = current_word.acoustic_start_sample
-                target = current_word.acoustic_start_sample - right_ext
+                min_sample = max(0, int(last_dropped.acoustic_end_sample))
+                max_sample = current_start_sample
+                target = current_start_sample - right_ext
                 if max_sample > min_sample:
                     snapped = snap_coarticulation_cut(
                         max(min_sample, min(target, max_sample)),
@@ -693,46 +793,59 @@ def _build_spans(
                         min_sample=min_sample,
                         max_sample=max_sample,
                     )
-                    right_ext = max(0, current_word.acoustic_start_sample - snapped)
+                    right_ext = max(0, current_start_sample - snapped)
                 right_fade = max(
                     right_fade,
                     _ms_to_samples(COARTICULATION_FADE_MIN_MS),
                 )
+                forced_in_next = True
         span_end = _clamp_sample(
             max(
                 current_start + 1,
-                previous_word.acoustic_end_sample + left_ext,
+                previous_end + left_ext,
             ),
             media_samples,
         )
         spans.append(
             _Span(
-                word_indices=list(current_indices),
+                unit_indices=list(current_indices),
                 start_sample=current_start,
                 end_sample=span_end,
-                first_word_start_sample=word_nodes[current_indices[0]].acoustic_start_sample,
-                last_word_end_sample=previous_word.acoustic_end_sample,
+                first_word_start_sample=int(
+                    units[current_indices[0]].acoustic_start_sample
+                ),
+                last_word_end_sample=previous_end,
                 fade_in_samples=current_fade_in,
                 fade_out_samples=left_fade,
+                forced_cut_in=current_forced_in,
+                forced_cut_out=forced_out,
             )
         )
         current_indices = [current_index]
         current_start = _clamp_sample(
-            current_word.acoustic_start_sample - right_ext,
+            current_start_sample - right_ext,
             media_samples,
         )
         current_fade_in = right_fade
+        current_forced_in = forced_in_next
 
     last_index = kept_indices[-1]
-    last_word = word_nodes[last_index]
+    last_unit = units[last_index]
     trailing_dropped = [
-        word_nodes[index]
-        for index in range(last_index + 1, len(word_nodes))
-        if word_nodes[index].dropped
+        units[index]
+        for index in range(last_index + 1, len(units))
+        if units[index].dropped
     ]
-    _unused_start, span_end, _unused_in, fade_out = _mark_span_edges(
-        first_word=last_word,
-        last_word=last_word,
+    (
+        _unused_start,
+        span_end,
+        _unused_in,
+        fade_out,
+        _,
+        forced_out,
+    ) = _mark_span_edges(
+        first_unit=last_unit,
+        last_unit=last_unit,
         dropped_before=(),
         dropped_after=trailing_dropped,
         edge_guard=edge_guard,
@@ -743,16 +856,78 @@ def _build_spans(
     span_end = _clamp_sample(max(current_start + 1, span_end), media_samples)
     spans.append(
         _Span(
-            word_indices=list(current_indices),
+            unit_indices=list(current_indices),
             start_sample=current_start,
             end_sample=span_end,
-            first_word_start_sample=word_nodes[current_indices[0]].acoustic_start_sample,
-            last_word_end_sample=last_word.acoustic_end_sample,
+            first_word_start_sample=int(
+                units[current_indices[0]].acoustic_start_sample
+            ),
+            last_word_end_sample=int(last_unit.acoustic_end_sample),
             fade_in_samples=current_fade_in,
             fade_out_samples=fade_out,
+            forced_cut_in=current_forced_in,
+            forced_cut_out=forced_out,
         )
     )
     return spans
+
+
+def _sample_to_frame_floor(sample: int, fps_num: int, fps_den: int) -> int:
+    denominator = SAMPLE_RATE * fps_den
+    return (max(0, int(sample)) * fps_num) // denominator
+
+
+def _sample_to_frame_ceil(sample: int, fps_num: int, fps_den: int) -> int:
+    denominator = SAMPLE_RATE * fps_den
+    numerator = max(0, int(sample)) * fps_num
+    return -(-numerator // denominator)
+
+
+def _rms_at_sample(rms_db_10ms: np.ndarray, sample: int) -> float:
+    if rms_db_10ms.size == 0:
+        return float("-inf")
+    index = max(
+        0,
+        min(int(sample) // BIN_SAMPLES_48K, rms_db_10ms.size - 1),
+    )
+    value = float(rms_db_10ms[index])
+    return value if np.isfinite(value) else float("-inf")
+
+
+def _merge_frame_spans(
+    spans: Sequence[_Span],
+    frames_in: Sequence[int],
+    frames_out: Sequence[int],
+) -> tuple[list[_Span], list[int], list[int]]:
+    merged_spans: list[_Span] = []
+    merged_in: list[int] = []
+    merged_out: list[int] = []
+    for span, frame_in, frame_out in zip(
+        spans,
+        frames_in,
+        frames_out,
+        strict=False,
+    ):
+        if merged_spans and merged_out[-1] >= frame_in:
+            previous = merged_spans[-1]
+            merged_spans[-1] = _Span(
+                unit_indices=[*previous.unit_indices, *span.unit_indices],
+                start_sample=min(previous.start_sample, span.start_sample),
+                end_sample=max(previous.end_sample, span.end_sample),
+                first_word_start_sample=previous.first_word_start_sample,
+                last_word_end_sample=span.last_word_end_sample,
+                fade_in_samples=previous.fade_in_samples,
+                fade_out_samples=span.fade_out_samples,
+                forced_cut_in=previous.forced_cut_in,
+                forced_cut_out=span.forced_cut_out,
+            )
+            merged_in[-1] = min(merged_in[-1], frame_in)
+            merged_out[-1] = max(merged_out[-1], frame_out)
+        else:
+            merged_spans.append(span)
+            merged_in.append(frame_in)
+            merged_out.append(frame_out)
+    return merged_spans, merged_in, merged_out
 
 
 def _quantize_spans(
@@ -776,19 +951,42 @@ def _quantize_spans(
         end = _clamp_sample(span.end_sample, media_samples)
         if end <= start:
             end = min(media_samples, start + 1)
-        start_frame = sample_to_frame(start, fps_num, fps_den)
-        end_frame = sample_to_frame(end, fps_num, fps_den)
-        start_frame = max(0, min(start_frame, max(0, total_frames - 1)))
-        end_frame = max(0, min(end_frame, total_frames))
-        if end_frame <= start_frame:
-            end_frame = min(total_frames, start_frame + 1)
+        cand_in = sample_to_frame(start, fps_num, fps_den)
+        if frame_to_sample(cand_in, fps_num, fps_den) > span.first_word_start_sample:
+            start_frame = _sample_to_frame_floor(start, fps_num, fps_den)
+        else:
+            start_frame = cand_in
+        cand_out = sample_to_frame(end, fps_num, fps_den)
+        if frame_to_sample(cand_out, fps_num, fps_den) < span.last_word_end_sample:
+            end_frame = _sample_to_frame_ceil(end, fps_num, fps_den)
+        else:
+            end_frame = cand_out
+        if total_frames > 0:
+            start_frame = max(0, min(start_frame, total_frames - 1))
+            end_frame = max(0, min(end_frame, total_frames))
             if end_frame <= start_frame:
-                start_frame = max(0, end_frame - 1)
+                end_frame = min(total_frames, start_frame + 1)
+                if end_frame <= start_frame:
+                    start_frame = max(0, end_frame - 1)
+        else:
+            start_frame = max(0, start_frame)
+            end_frame = max(start_frame + 1, end_frame)
+        if end_frame <= start_frame:
+            end_frame = start_frame + 1
         frames_in.append(start_frame)
         frames_out.append(end_frame)
 
-    for index in range(1, len(spans)):
-        removed = max(0, spans[index].start_sample - spans[index - 1].end_sample)
+    quantized_spans, frames_in, frames_out = _merge_frame_spans(
+        spans,
+        frames_in,
+        frames_out,
+    )
+    for index in range(1, len(quantized_spans)):
+        removed = max(
+            0,
+            quantized_spans[index].start_sample
+            - quantized_spans[index - 1].end_sample,
+        )
         skip_frames = sample_to_frame(removed, fps_num, fps_den)
         current_skip = frames_in[index] - frames_out[index - 1]
         delta = skip_frames - current_skip
@@ -798,36 +996,84 @@ def _quantize_spans(
         b_adj = delta // 2
         frames_in[index] += a_adj
         frames_out[index - 1] -= b_adj
-        frames_in[index] = max(0, min(frames_in[index], max(0, total_frames - 1)))
-        frames_out[index - 1] = max(0, min(frames_out[index - 1], total_frames))
-    for index in range(len(spans)):
+        frames_in[index] = max(
+            0,
+            min(frames_in[index], max(0, total_frames - 1)),
+        )
+        frames_out[index - 1] = max(
+            0,
+            min(frames_out[index - 1], total_frames),
+        )
+    for index, span in enumerate(quantized_spans):
+        max_start_frame = _sample_to_frame_floor(
+            max(0, span.first_word_start_sample),
+            fps_num,
+            fps_den,
+        )
+        min_end_frame = _sample_to_frame_ceil(
+            max(0, span.last_word_end_sample),
+            fps_num,
+            fps_den,
+        )
+        if frames_in[index] > max_start_frame:
+            frames_in[index] = max_start_frame
+        if frames_out[index] < min_end_frame:
+            frames_out[index] = min_end_frame
+        if total_frames > 0:
+            frames_in[index] = max(
+                0,
+                min(frames_in[index], max(0, total_frames - 1)),
+            )
+            frames_out[index] = max(
+                0,
+                min(frames_out[index], total_frames),
+            )
+            if frames_out[index] <= frames_in[index]:
+                frames_out[index] = min(total_frames, frames_in[index] + 1)
+                if frames_out[index] <= frames_in[index]:
+                    frames_in[index] = max(0, frames_out[index] - 1)
+        else:
+            if frames_out[index] <= frames_in[index]:
+                frames_out[index] = frames_in[index] + 1
+        if index > 0 and frames_in[index] < frames_out[index - 1]:
+            frames_in[index] = frames_out[index - 1]
+            if frames_out[index] <= frames_in[index]:
+                frames_out[index] = min(
+                    total_frames,
+                    frames_in[index] + 1,
+                )
+    quantized_spans, frames_in, frames_out = _merge_frame_spans(
+        quantized_spans,
+        frames_in,
+        frames_out,
+    )
+    for index in range(len(quantized_spans)):
         if frames_out[index] <= frames_in[index]:
             frames_out[index] = min(total_frames, frames_in[index] + 1)
             if frames_out[index] <= frames_in[index]:
                 frames_in[index] = max(0, frames_out[index] - 1)
-        if index > 0 and frames_in[index] < frames_out[index - 1]:
-            frames_in[index] = frames_out[index - 1]
-            if frames_out[index] <= frames_in[index]:
-                frames_out[index] = min(total_frames, frames_in[index] + 1)
 
     timeline_in_frames: list[int] = []
     timeline_out_frames: list[int] = []
     cursor_frame = 0
-    for index in range(len(spans)):
+    for index in range(len(quantized_spans)):
         duration_frames = frames_out[index] - frames_in[index]
         timeline_in_frames.append(cursor_frame)
         timeline_out_frames.append(cursor_frame + duration_frames)
         cursor_frame += duration_frames
 
+    noise_floor_db = estimate_noise_floor_db(rms)
     segments: list[CutSegment] = []
     previous_audio_out: int | None = None
-    for index, span in enumerate(spans):
+    for index, span in enumerate(quantized_spans):
         timeline_in = timeline_in_frames[index]
         timeline_out = timeline_out_frames[index]
         source_in = frames_in[index]
-        video_shift = frame_to_sample(timeline_in, fps_num, fps_den) - frame_to_sample(
-            source_in, fps_num, fps_den
-        )
+        video_shift = frame_to_sample(
+            timeline_in,
+            fps_num,
+            fps_den,
+        ) - frame_to_sample(source_in, fps_num, fps_den)
         audio_timeline_in = 0 if previous_audio_out is None else previous_audio_out
         audio_source_in = audio_timeline_in - video_shift
         if audio_source_in < 0:
@@ -847,6 +1093,16 @@ def _quantize_spans(
         duration_audio = audio_source_out - audio_source_in
         fade_in = min(span.fade_in_samples, max(0, duration_audio - 1))
         fade_out = min(span.fade_out_samples, max(0, duration_audio - fade_in))
+        source_in_sample = frame_to_sample(source_in, fps_num, fps_den)
+        source_out_sample = frame_to_sample(frames_out[index], fps_num, fps_den)
+        force_fade_in = bool(span.forced_cut_in) or (
+            _rms_at_sample(rms, source_in_sample)
+            > noise_floor_db + 12.0
+        )
+        force_fade_out = bool(span.forced_cut_out) or (
+            _rms_at_sample(rms, source_out_sample)
+            > noise_floor_db + 12.0
+        )
         segments.append(
             CutSegment(
                 clip_id=f"s{index + 1}",
@@ -866,6 +1122,8 @@ def _quantize_spans(
                     span.last_word_end_sample,
                 ),
                 applied_join_in="hard",
+                force_fade_in=force_fade_in,
+                force_fade_out=force_fade_out,
             )
         )
         previous_audio_out = audio_timeline_out
@@ -919,8 +1177,6 @@ def _quantize_spans(
                     current.audio_timeline_in_sample = new_boundary
                     current.applied_join_in = "j_cut"
                     applied_offsets += 1
-                elif handle_check:
-                    skipped_offsets += 1
                 else:
                     skipped_offsets += 1
             elif cut_mode == "l_cut":
@@ -953,7 +1209,7 @@ def _quantize_spans(
 
 
 def _removed_segments_and_gaps(
-    word_nodes: Sequence[WordNode],
+    word_nodes: Sequence[Any],
     segments: Sequence[CutSegment],
     *,
     media: MediaInfo,
@@ -1441,11 +1697,28 @@ def _build_once(
         word.drop_reason = None
     clip_by_id = {clip.clip_id: clip for clip in graph.clips}
     media_samples = graph.duration_samples or media.duration_samples
+    non_speech_units = [
+        _NonSpeechUnit(
+            clip_id=clip.clip_id,
+            start_sample=clip.start_sample,
+            end_sample=clip.end_sample,
+            peak_db=clip.peak_db,
+        )
+        for clip in graph.clips
+        if clip.kind == "non_speech_audio"
+    ]
 
     for word in word_nodes:
         if word.clip_id in state.manual_drop_ids:
             word.dropped = True
             word.drop_reason = "discard"
+        elif word.word_id in state.manual_drop_word_ids:
+            word.dropped = True
+            word.drop_reason = "discard"
+    for unit in non_speech_units:
+        if unit.clip_id in state.manual_drop_ids:
+            unit.dropped = True
+            unit.drop_reason = "discard"
 
     auto_hallucination_clips: set[int] = set()
     if auto_drop_hallucinations:
@@ -1484,17 +1757,30 @@ def _build_once(
             ):
                 word.dropped = True
                 word.drop_reason = "range"
+        for unit in non_speech_units:
+            if unit.dropped:
+                continue
+            if unit.start_sample < range_end and unit.end_sample > range_start:
+                unit.dropped = True
+                unit.drop_reason = "range"
 
     for word in word_nodes:
         if word.word_id in state.extra_dropped_word_ids and not word.dropped:
             word.dropped = True
             word.drop_reason = "auto_action"
 
-    if not any(not word.dropped for word in word_nodes):
-        raise PlannerError("no kept words after discards")
+    units: list[Any] = [*word_nodes, *non_speech_units]
+    units.sort(
+        key=lambda unit: (
+            int(unit.acoustic_start_sample),
+            0 if isinstance(unit, WordNode) else 1,
+        )
+    )
+    if not any(not unit.dropped for unit in units):
+        raise PlannerError("no kept units after discards")
 
     spans = _build_spans(
-        word_nodes,
+        units,
         spacing=spacing,
         rms=rms,
         media_samples=media_samples,
@@ -1514,7 +1800,7 @@ def _build_once(
         media.fps_den,
     )
     removed, long_gaps = _removed_segments_and_gaps(
-        word_nodes,
+        units,
         segments,
         media=media,
         media_samples=media_samples,
@@ -1530,7 +1816,13 @@ def _build_once(
         clip_words = [word for word in word_nodes if word.clip_id == clip_id]
         if clip_words and all(word.dropped for word in clip_words):
             drop_clip_ids.add(clip_id)
+    for unit in non_speech_units:
+        if unit.dropped:
+            drop_clip_ids.add(unit.clip_id)
     dropped_clip_ids = sorted(drop_clip_ids)
+    dropped_word_ids = sorted(
+        word.word_id for word in word_nodes if word.dropped
+    )
 
     aligned_clip_ids = sorted(
         {
@@ -1575,6 +1867,7 @@ def _build_once(
         skipped_tokenless_clip_ids=skipped_tokenless_clip_ids,
         aligner_error=None,
         dropped_clip_ids=dropped_clip_ids,
+        dropped_word_ids=dropped_word_ids,
         confirmed_keep_clip_ids=sorted(state.keep_clip_ids),
         confirm_verify_clip_ids=sorted(state.confirm_verify_clip_ids),
         confirm_drop_clip_ids=sorted(state.confirm_drop_clip_ids),
@@ -1742,6 +2035,9 @@ def build_cut_plan(
     auto_drop_retakes: bool = False,
     discard_ranges: Sequence[DiscardRange] | None = None,
     discard_clip_ids: Sequence[int] | None = None,
+    discard_word_ids: Sequence[int] | None = None,
+    add_discard_word_ids: Sequence[int] = (),
+    remove_discard_word_ids: Sequence[int] = (),
     confirm_keep_clip_ids: Sequence[int] | None = None,
     update_mode: str = "replace",
     add_discard_clip_ids: Sequence[int] = (),
@@ -1780,9 +2076,12 @@ def build_cut_plan(
         work=work,
         update_mode=update_mode,
         discard_clip_ids=discard_clip_ids,
+        discard_word_ids=discard_word_ids,
         confirm_keep_clip_ids=confirm_keep_clip_ids,
         add_discard_clip_ids=add_discard_clip_ids,
         remove_discard_clip_ids=remove_discard_clip_ids,
+        add_discard_word_ids=add_discard_word_ids,
+        remove_discard_word_ids=remove_discard_word_ids,
         add_confirm_keep_clip_ids=add_confirm_keep_clip_ids,
         confirm_drop_clip_ids=confirm_drop_clip_ids,
         add_confirm_drop_clip_ids=add_confirm_drop_clip_ids,

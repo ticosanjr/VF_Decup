@@ -693,6 +693,29 @@ def _load_work_graph(work: Path) -> WordGraph | None:
         return None
 
 
+_VFR_WARNING_MESSAGE = (
+    "Video com taxa de quadros variavel (VFR) detectado: "
+    "r_frame_rate difere de avg_frame_rate em mais de 1%. "
+    "Os cortes por frame podem ter pequenos desvios de duracao; "
+    "revise o preview ou converta a midia para CFR."
+)
+
+
+def _vfr_warning_for(is_vfr: bool) -> str | None:
+    return _VFR_WARNING_MESSAGE if is_vfr else None
+
+
+def _work_media_is_vfr(work: Path) -> bool:
+    path = work / "media.json"
+    if not path.is_file():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("is_vfr") is True
+
+
 def _sample_only_clips(
     audio: np.ndarray,
     rms: np.ndarray,
@@ -927,7 +950,7 @@ def _analyze_impl(
         )
         _emit_progress(work, "analyze", 3, 3, progress_cb)
         task_progress.update(3, "analyze")
-        return {
+        payload: dict[str, object] = {
             "ok": True,
             "sample_only": True,
             "post_glossary_candidates": post_candidates,
@@ -946,6 +969,10 @@ def _analyze_impl(
             "asr_backend": asr_backend,
             **sample,
         }
+        warning = _vfr_warning_for(bool(info.is_vfr))
+        if warning:
+            payload["vfr_warning"] = warning
+        return payload
 
     reused_shared = False
     if not force:
@@ -1010,7 +1037,7 @@ def _analyze_impl(
             model_size=model_size,
             asr_backend=asr_backend,
         )
-        return {
+        payload: dict[str, object] = {
             "ok": True,
             "reused_from_shared_cache": bool(
                 reused_shared or _is_shared_work
@@ -1063,6 +1090,10 @@ def _analyze_impl(
                 analysis_payload.get("output_lufs", 0.0) or 0.0
             ),
         }
+        warning = _vfr_warning_for(_work_media_is_vfr(work))
+        if warning:
+            payload["vfr_warning"] = warning
+        return payload
 
     assets = ensure_analysis_assets(video, work, force=force)
     _emit_progress(work, "analyze", 1, 3, progress_cb)
@@ -1115,6 +1146,7 @@ def _analyze_impl(
         transcription.non_speech_spans,
         rms,
         hf_rms,
+        vad_probs_10ms=getattr(transcription, "vad_probs_10ms", None),
         media_samples=max(1, int(info.duration_samples)),
         hotwords=hotwords_used,
         av_start_offset_sec=_av_start_offset_sec(info),
@@ -1270,7 +1302,7 @@ def _analyze_impl(
         model_size=model_size,
         asr_backend=asr_backend,
     )
-    return {
+    payload: dict[str, object] = {
         "ok": True,
         "reused_from_shared_cache": False,
         "cached": False,
@@ -1315,6 +1347,10 @@ def _analyze_impl(
         "output_lufs": assets.output_lufs,
         "aligner_error": None,
     }
+    warning = _vfr_warning_for(bool(info.is_vfr))
+    if warning:
+        payload["vfr_warning"] = warning
+    return payload
 
 def _reuse_or_status_impl(
     video_path: str,
@@ -1388,17 +1424,53 @@ def _reuse_or_status_impl(
     return payload
 
 
-def _compact_clip_words(clip: dict[str, object]) -> list[dict[str, object]]:
+def _word_id_lookup_for_work(work: Path) -> dict[tuple[int, int], int]:
+    graph = _load_work_graph(work)
+    if graph is None:
+        return {}
+    return {
+        (node.clip_id, node.index_in_clip): node.word_id
+        for node in graph.words
+    }
+
+
+def _compact_clip_words(
+    clip: dict[str, object],
+    word_id_lookup: dict[tuple[int, int], int] | None = None,
+) -> list[dict[str, object]]:
     words = clip.get("words", [])
     if not isinstance(words, list):
         return []
+    clip_id_raw = clip.get("clip_id")
+    clip_id = (
+        int(clip_id_raw)
+        if isinstance(clip_id_raw, int) and not isinstance(clip_id_raw, bool)
+        else None
+    )
     compact: list[dict[str, object]] = []
     for index, word in enumerate(words):
         if not isinstance(word, dict):
             continue
+        raw_index = word.get("index", index)
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+            word_index = index
+        else:
+            word_index = raw_index
+        raw_word_id = word.get("word_id")
+        if isinstance(raw_word_id, int) and not isinstance(raw_word_id, bool):
+            word_id = raw_word_id
+        elif (
+            word_id_lookup is not None
+            and clip_id is not None
+            and (clip_id, word_index) in word_id_lookup
+        ):
+            word_id = word_id_lookup[(clip_id, word_index)]
+        else:
+            word_id = word_index
         compact.append(
             {
-                "index": word.get("index", index),
+                "word_id": word_id,
+                "index": raw_index,
                 "word": word.get("text", ""),
                 "start_sec": int(word.get("start_sample", 0)) / SAMPLE_RATE,
                 "end_sec": int(word.get("end_sample", 0)) / SAMPLE_RATE,
@@ -1411,6 +1483,28 @@ _NUMBERED_WORD_FLAGS = frozenset(
     {"INTERNAL_RESTART", "INTERNAL_STUTTER", "RETAKE_CANDIDATE"}
 )
 _NUMBERED_WORDS_MAX = 80
+_COMPACT_TRANSCRIPT_MAX_CLIPS = 2000
+
+
+def _compact_transcript_clip(clip: dict[str, object]) -> dict[str, object]:
+    flags = clip.get("flags", [])
+    if not isinstance(flags, list):
+        flags = []
+    start_sample = int(clip.get("start_sample", 0))
+    end_sample = int(clip.get("end_sample", start_sample))
+    item: dict[str, object] = {
+        "id": clip.get("clip_id"),
+        "t0": round(start_sample / SAMPLE_RATE, 3),
+        "t1": round(end_sample / SAMPLE_RATE, 3),
+        "text": str(clip.get("text", "") or ""),
+        "flags": flags,
+        "rg": clip.get("retake_group"),
+    }
+    if flags:
+        numbered = _numbered_words(clip)
+        if numbered:
+            item["numbered_words"] = numbered
+    return item
 
 
 def _numbered_words(clip: dict[str, object]) -> str:
@@ -1440,6 +1534,7 @@ def _transcript_impl(
     include_words: bool = False,
     overlap: int | None = None,
     only_flagged: bool = False,
+    compact: bool = False,
 ) -> dict[str, object]:
     if offset < 0:
         raise ValueError("offset must be >= 0")
@@ -1452,6 +1547,9 @@ def _transcript_impl(
     work = Path(work_dir).resolve()
     transcript = _load_transcript(work)
     clips_payload = transcript.get("clips")
+    word_id_lookup = (
+        _word_id_lookup_for_work(work) if include_words else None
+    )
     if isinstance(clips_payload, list):
         total = len(clips_payload)
         if only_flagged:
@@ -1464,6 +1562,67 @@ def _transcript_impl(
             ]
         else:
             source_clips = list(clips_payload)
+        if compact:
+            selected = source_clips[:_COMPACT_TRANSCRIPT_MAX_CLIPS]
+            compact_all: list[dict[str, object]] = []
+            filler_count = 0
+            for clip in selected:
+                if not isinstance(clip, dict):
+                    continue
+                flags = clip.get("flags", [])
+                if isinstance(flags, list) and "FILLER" in flags:
+                    filler_count += 1
+                compact_all.append(_compact_transcript_clip(clip))
+            all_ids = _clip_ids_from_transcript(transcript)
+            if only_flagged:
+                _state = _read_state(work)
+                _sha = _transcript_sha256(work)
+                if (
+                    _state is None
+                    or _state.get("analysis_sha256") != _sha
+                    or _state.get("total_clips") != len(all_ids)
+                ):
+                    _read_ids: set[int] = set()
+                else:
+                    _read_ids = _state_read_ids(_state) & all_ids
+                read_progress = {
+                    "read": len(_read_ids),
+                    "total": len(all_ids),
+                    "complete": _read_ids == all_ids and bool(all_ids),
+                }
+            else:
+                read_progress = _record_read_state(
+                    work,
+                    transcript,
+                    sorted(all_ids),
+                    None,
+                )
+            next_step = None
+            if filler_count:
+                next_step = (
+                    f"Encontrados {filler_count} clipes [FILLER]. Por padrao "
+                    "MANTENHA-OS; pergunte antes de descartar."
+                )
+            payload: dict[str, object] = {
+                "ok": True,
+                "compact": True,
+                "time_unit": "seconds",
+                "sample_rate": SAMPLE_RATE,
+                "clips": compact_all,
+                "total": len(clips_payload),
+                "offset": 0,
+                "limit": _COMPACT_TRANSCRIPT_MAX_CLIPS,
+                "next_offset": None,
+                "filler_count": filler_count,
+                "read_progress": read_progress,
+                "next_step": next_step,
+                "editorial_counts": transcript.get("editorial_counts", {}),
+                "hotwords_used": transcript.get("hotwords_used"),
+            }
+            if only_flagged:
+                payload["filtered_only_flagged"] = True
+                payload["total_flagged"] = len(source_clips)
+            return payload
         page = source_clips[offset : offset + limit]
         next_offset = (
             max(offset + 1, offset + limit - overlap)
@@ -1499,7 +1658,7 @@ def _transcript_impl(
                 "word_count": len(words),
             }
             if include_words:
-                compact_clip["words"] = _compact_clip_words(clip)
+                compact_clip["words"] = _compact_clip_words(clip, word_id_lookup)
             elif words and (
                 only_flagged
                 or any(
@@ -1708,6 +1867,9 @@ def _plan_impl_core(
     dry_run: bool,
     discard_ranges: list[dict[str, object]] | None = None,
     discard_clip_ids: list[int] | None = None,
+    discard_word_ids: list[int] | None = None,
+    add_discard_word_ids: list[int] | None = None,
+    remove_discard_word_ids: list[int] | None = None,
     confirm_keep_clip_ids: list[int] | None = None,
     update_mode: Literal["replace", "merge"] = "replace",
     add_discard_clip_ids: list[int] | None = None,
@@ -1753,14 +1915,15 @@ def _plan_impl_core(
     if update_mode == "merge" and any(
         [
             discard_clip_ids,
+            discard_word_ids,
             trim_clips,
             confirm_drop_clip_ids,
         ]
     ):
         raise ValueError(
             "merge_mode_requires_add_params: use add_trim_clips/"
-            "add_discard_clip_ids/add_confirm_* with "
-            "update_mode='merge' or switch to update_mode='replace'."
+            "add_discard_clip_ids/add_discard_word_ids/add_confirm_* "
+            "with update_mode='merge' or switch to update_mode='replace'."
         )
     work = Path(work_dir).resolve()
     _previous_trim_ids: set[int] = set()
@@ -1830,10 +1993,13 @@ def _plan_impl_core(
         auto_drop_hallucinations=auto_drop_hallucinations,
         auto_drop_retakes=auto_drop_retakes,
         discard_clip_ids=discard_clip_ids,
+        discard_word_ids=discard_word_ids,
         confirm_keep_clip_ids=confirm_keep_clip_ids,
         update_mode=update_mode,
         add_discard_clip_ids=add_discard_clip_ids or [],
         remove_discard_clip_ids=remove_discard_clip_ids or [],
+        add_discard_word_ids=add_discard_word_ids or [],
+        remove_discard_word_ids=remove_discard_word_ids or [],
         add_confirm_keep_clip_ids=add_confirm_keep_clip_ids or [],
         confirm_drop_clip_ids=confirm_drop_clip_ids,
         add_confirm_drop_clip_ids=add_confirm_drop_clip_ids or [],
@@ -2001,6 +2167,7 @@ def _plan_impl_core(
             item.model_dump(mode="json") for item in plan.residual_repetitions
         ],
         "dropped_clip_ids": plan.dropped_clip_ids,
+        "dropped_word_ids": plan.dropped_word_ids,
         "aligned_clip_ids": plan.aligned_clip_ids,
         "aligner_error": plan.aligner_error,
         "confirmed_keep_clip_ids": plan.confirmed_keep_clip_ids,
@@ -2063,6 +2230,9 @@ def _plan_impl_core(
         ] = replace_dropped_previous_trims_fix_hint
         if not auto_apply_replaced_fix_hint:
             payload["fix_hint"] = replace_dropped_previous_trims_fix_hint
+    warning = _vfr_warning_for(bool(plan.media.is_vfr))
+    if warning:
+        payload["vfr_warning"] = warning
     return payload
 
 
@@ -2490,13 +2660,21 @@ def _locate_phrase_impl(
     )
 
     sentences: list[_Sentence] = []
-    offsets: list[tuple[AtomicClip, int]] = []
+    offsets: list[tuple[AtomicClip, int, list[int]]] = []
+    word_id_lookup = _word_id_lookup_for_work(work)
     global_index = 0
     for clip in sorted(
         (c for c in clips if c.kind == "speech"),
         key=lambda item: item.start_sample,
     ):
-        offsets.append((clip, global_index))
+        clip_word_ids: list[int] = []
+        for position, word in enumerate(clip.words):
+            word_index = word.index if isinstance(word.index, int) else position
+            word_id = word_id_lookup.get((clip.clip_id, word_index))
+            if word_id is None:
+                word_id = global_index + len(clip_word_ids)
+            clip_word_ids.append(word_id)
+        offsets.append((clip, global_index, clip_word_ids))
         words = [
             _Word(
                 word=word.text,
@@ -2553,23 +2731,54 @@ def _locate_phrase_impl(
     for match in matches:
         clip = None
         base = 0
-        for candidate, candidate_base in offsets:
+        clip_word_ids: list[int] = []
+        for candidate, candidate_base, candidate_word_ids in offsets:
             end_index = candidate_base + len(candidate.words)
             if candidate_base <= match.word_start_index < end_index:
                 clip = candidate
                 base = candidate_base
+                clip_word_ids = candidate_word_ids
                 break
         if clip is None:
             continue
+        local_start = match.word_start_index - base
+        local_end = match.word_end_index - base
+        matched_word_ids = (
+            clip_word_ids[local_start : local_end + 1]
+            if 0 <= local_start <= local_end < len(clip_word_ids)
+            else []
+        )
         payload_matches.append(
             {
                 "clip_id": clip.clip_id,
-                "word_start_index": match.word_start_index - base,
-                "word_end_index": match.word_end_index - base,
+                "word_id": (
+                    matched_word_ids[0] if matched_word_ids else None
+                ),
+                "word_ids": matched_word_ids,
+                "word_start_id": (
+                    matched_word_ids[0] if matched_word_ids else None
+                ),
+                "word_end_id": (
+                    matched_word_ids[-1] if matched_word_ids else None
+                ),
+                "word_start_index": local_start,
+                "word_end_index": local_end,
                 "matched_text": match.matched_text,
                 "source_start_sec": match.source_start_sec,
                 "source_end_sec": match.source_end_sec,
                 "sentence_id": match.sentence_id,
+                "words": [
+                    {
+                        "word_id": word_id,
+                        "index": index,
+                        "word": word.text,
+                        "start_sec": word.start_sample / SAMPLE_RATE,
+                        "end_sec": word.end_sample / SAMPLE_RATE,
+                    }
+                    for index, (word, word_id) in enumerate(
+                        zip(clip.words, clip_word_ids, strict=False)
+                    )
+                ],
                 "numbered_words": [
                     f"{index}: {word.text}"
                     for index, word in enumerate(clip.words)
@@ -3461,12 +3670,14 @@ def cut_transcript(
     include_words: bool = False,
     overlap: int = 5,
     only_flagged: bool = False,
+    compact: bool = False,
 ) -> dict[str, object]:
     """Return a compact transcript with 40-clip pages by default.
 
-    With ``only_flagged=True`` only clips with flags are returned
-    (with ``numbered_words``) and the read state is never touched,
-    so ``require_full_read`` in ``cut_plan`` is unaffected.
+    With ``compact=True`` all clips (up to 2000) are returned in a single
+    ultra-compact pass and read_state is marked complete. With
+    ``only_flagged=True`` only clips with flags are returned (with
+    ``numbered_words``) and the read state is never touched.
     """
     effective_overlap = min(overlap, max(0, limit - 1))
     return _transcript_impl(
@@ -3476,6 +3687,7 @@ def cut_transcript(
         include_words,
         effective_overlap,
         only_flagged=only_flagged,
+        compact=compact,
     )
 
 
@@ -3496,6 +3708,9 @@ def cut_plan(
     auto_drop_retakes: bool = False,
     dry_run: bool = False,
     discard_clip_ids: list[int] | None = None,
+    discard_word_ids: list[int] | None = None,
+    add_discard_word_ids: list[int] | None = None,
+    remove_discard_word_ids: list[int] | None = None,
     confirm_keep_clip_ids: list[int] | None = None,
     update_mode: Literal["replace", "merge"] = "replace",
     add_discard_clip_ids: list[int] | None = None,
@@ -3537,10 +3752,13 @@ def cut_plan(
             dry_run,
             discard_ranges=discard_ranges,
             discard_clip_ids=discard_clip_ids,
+            discard_word_ids=discard_word_ids,
             confirm_keep_clip_ids=confirm_keep_clip_ids,
             update_mode=update_mode,
             add_discard_clip_ids=add_discard_clip_ids,
             remove_discard_clip_ids=remove_discard_clip_ids,
+            add_discard_word_ids=add_discard_word_ids,
+            remove_discard_word_ids=remove_discard_word_ids,
             add_confirm_keep_clip_ids=add_confirm_keep_clip_ids,
             require_full_read=require_full_read,
             trim_clips=trim_clips,

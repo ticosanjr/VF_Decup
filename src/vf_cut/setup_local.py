@@ -101,6 +101,86 @@ def _uv_available() -> bool:
     return shutil.which("uv") is not None
 
 
+def _cuda_tag_from_version(version: str) -> str:
+    match = re.search(r"\+cu(\d+)", version)
+    return match.group(1) if match else ""
+
+
+def _expected_torch_cuda_tag(torch_module: Any) -> str:
+    version_tag = _cuda_tag_from_version(str(getattr(torch_module, "__version__", "")))
+    if version_tag:
+        return version_tag
+    version_info = getattr(torch_module, "version", None)
+    cuda_version = str(getattr(version_info, "cuda", "") or "")
+    return re.sub(r"[^0-9]", "", cuda_version)
+
+
+def verify_align_runtime() -> dict[str, Any]:
+    """Fail closed when torch/torchaudio CUDA builds diverge or MMS_FA is missing.
+
+    A CUDA-enabled ``torch`` must be paired with a ``torchaudio`` wheel from the
+    same PyTorch index; silently accepting a CPU-only wheel is forbidden.
+    """
+    try:
+        import torch
+    except Exception as exc:
+        raise SetupError(
+            "Extra align incompleto: torch nao instalado "
+            f"({exc}). Rode uv sync --extra align."
+        ) from exc
+    try:
+        import torchaudio
+    except Exception as exc:
+        raise SetupError(
+            "Extra align incompleto: torchaudio nao instalado "
+            f"({exc}). Rode uv sync --extra align."
+        ) from exc
+
+    try:
+        cuda_available = bool(torch.cuda.is_available())
+    except Exception as exc:
+        raise SetupError(f"Falha ao consultar CUDA do torch: {exc}") from exc
+
+    torch_version = str(getattr(torch, "__version__", ""))
+    torchaudio_version = str(getattr(torchaudio, "__version__", ""))
+    expected_tag = _expected_torch_cuda_tag(torch)
+    torchaudio_tag = _cuda_tag_from_version(torchaudio_version)
+
+    if cuda_available and (
+        not torchaudio_tag or (expected_tag and torchaudio_tag != expected_tag)
+    ):
+        raise SetupError(
+            "Mismatch de indice PyTorch/torchaudio: torch "
+            f"{torch_version or 'desconhecido'} e torchaudio "
+            f"{torchaudio_version or 'desconhecido'} com CUDA ativo. "
+            "Instale o wheel torchaudio do mesmo indice CUDA (pytorch-cu128) "
+            "com uv sync --extra align; wheel CPU nao e aceito com GPU NVIDIA."
+        )
+    if expected_tag and torchaudio_tag and expected_tag != torchaudio_tag:
+        raise SetupError(
+            "Mismatch de indice PyTorch/torchaudio: torch "
+            f"{torch_version or 'desconhecido'} (cu{expected_tag}) e torchaudio "
+            f"{torchaudio_version or 'desconhecido'} (cu{torchaudio_tag}). "
+            "Rode uv sync --extra align com o mesmo indice."
+        )
+
+    pipelines = getattr(torchaudio, "pipelines", None)
+    if getattr(pipelines, "MMS_FA", None) is None:
+        raise SetupError(
+            "torchaudio instalado sem torchaudio.pipelines.MMS_FA. "
+            "Rode uv sync --extra align e confira o indice CUDA do PyTorch."
+        )
+
+    return {
+        "ok": True,
+        "torch": torch_version,
+        "torchaudio": torchaudio_version,
+        "cuda_available": cuda_available,
+        "cuda_tag": expected_tag or torchaudio_tag,
+        "mms_fa": True,
+    }
+
+
 def _mcp_command() -> list[str]:
     project_root = _project_root()
     if project_root is not None and _uv_available():
@@ -168,6 +248,8 @@ def run(
             f"target directory does not exist: {target}; "
             "create it first or pass --create"
         )
+    if self_check:
+        verify_align_runtime()
     try:
         summary = register_mcp_package(
             target_dir,
@@ -191,7 +273,7 @@ def run(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="vf-cut-setup-local")
-    parser.add_argument("target_dir", help="local OpenCode project directory")
+    parser.add_argument("target_dir", nargs="?", help="local OpenCode project directory")
     parser.add_argument(
         "--create",
         action="store_true",
@@ -202,7 +284,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="skip FFmpeg/CUDA/NVENC self-check",
     )
+    parser.add_argument(
+        "--check-align",
+        action="store_true",
+        help="only verify torch/torchaudio CUDA alignment and MMS_FA availability",
+    )
     args = parser.parse_args(argv)
+
+    if args.check_align:
+        if args.target_dir is not None:
+            parser.error("--check-align does not accept target_dir")
+        try:
+            result = verify_align_runtime()
+        except SetupError as exc:
+            print(f"vf-cut setup failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.target_dir is None:
+        parser.error("target_dir is required unless --check-align is used")
 
     try:
         summary = run(

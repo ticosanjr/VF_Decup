@@ -52,11 +52,19 @@ def _clamp_fades(
     fade_out_frames: int,
     duration_frames: int,
 ) -> tuple[int, int]:
-    fade_in = max(0, min(fade_in_frames, duration_frames))
-    fade_out = max(0, min(fade_out_frames, duration_frames))
-    if fade_in + fade_out > duration_frames:
-        fade_out = max(0, duration_frames - fade_in)
-    return fade_in, fade_out
+    fade_in = max(0, int(fade_in_frames))
+    fade_out = max(0, int(fade_out_frames))
+    limit = max(0, int(duration_frames) - 1)
+    total = fade_in + fade_out
+    if total <= limit:
+        return fade_in, fade_out
+    if limit <= 0 or total <= 0:
+        return 0, 0
+    scaled_in = min(fade_in, (fade_in * limit) // total)
+    scaled_out = min(fade_out, limit - scaled_in)
+    if scaled_in + scaled_out > limit:
+        scaled_out = max(0, limit - scaled_in)
+    return scaled_in, scaled_out
 
 
 def _kdenlive_audio_clips(plan: CutPlan) -> list[KdenliveClipItem]:
@@ -82,13 +90,13 @@ def _kdenlive_audio_clips(plan: CutPlan) -> list[KdenliveClipItem]:
             timeline_in = max(0, timeline_in)
         previous_end = timeline_in + duration
         fade_in_raw = (
-            _samples_to_frames(segment.fade_in_samples, plan)
-            if segment.fade_in_samples > 0
+            max(1, _samples_to_frames(segment.fade_in_samples, plan))
+            if segment.force_fade_in
             else 0
         )
         fade_out_raw = (
-            _samples_to_frames(segment.fade_out_samples, plan)
-            if segment.fade_out_samples > 0
+            max(1, _samples_to_frames(segment.fade_out_samples, plan))
+            if segment.force_fade_out
             else 0
         )
         fade_in_frames, fade_out_frames = _clamp_fades(

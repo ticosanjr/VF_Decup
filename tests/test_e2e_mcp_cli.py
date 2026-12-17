@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import wave
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -287,10 +289,23 @@ def test_e2e_mcp_flow_and_cli(
     assert transcript_page["ok"] is True
     assert transcript_page["read_progress"]["complete"] is True
     assert transcript_page["clips"]
+    word_ids_by_text: dict[str, int] = {}
+    for clip in transcript_page["clips"]:
+        for word in clip.get("words", []):
+            assert isinstance(word.get("word_id"), int)
+            word_ids_by_text[str(word["word"])] = int(word["word_id"])
 
     located = mcp_server._locate_phrase_impl(str(work), "frase")
     assert located["ok"] is True
     assert located["count"] >= 1
+    located_match = located["matches"][0]
+    assert isinstance(located_match.get("word_id"), int)
+    assert located_match["word_id"] == word_ids_by_text["frase"]
+    assert located_match["word_ids"] == [word_ids_by_text["frase"]]
+    assert any(
+        word.get("word_id") == located_match["word_id"]
+        for word in located_match.get("words", [])
+    )
 
     planned = mcp_server.cut_plan.fn(
         str(work),
@@ -358,8 +373,30 @@ def test_e2e_mcp_flow_and_cli(
     cli_work = tmp_path / "cli_work"
     assert cli.main(["analyze", str(synthetic_video), str(cli_work)]) == 0
     capsys.readouterr()
-    assert cli.main(["transcript", str(cli_work), "--limit", "40"]) == 0
-    capsys.readouterr()
+    assert (
+        cli.main(["transcript", str(cli_work), "--limit", "40", "--compact"])
+        == 0
+    )
+    cli_transcript = json.loads(capsys.readouterr().out)
+    assert cli_transcript["compact"] is True
+    assert cli_transcript["read_progress"]["complete"] is True
+    assert cli_transcript["clips"]
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(cli_work),
+                "--dry-run",
+                "--discard-word-id",
+                "0",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    cli_discard_payload = json.loads(capsys.readouterr().out)
+    assert cli_discard_payload["ok"] is True
+    assert cli_discard_payload["dropped_word_ids"] == [0]
     assert (
         cli.main(
             [
@@ -595,3 +632,318 @@ def test_repetition_gate_blocks_export(
     )
     assert blocked["ok"] is False
     assert blocked["error_code"] == "repetition_gate_blocked"
+
+def test_cut_transcript_compact_returns_all_clips_and_marks_full_read(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+) -> None:
+    del fake_models
+    work = tmp_path / "compact_work"
+    analyzed = mcp_server._analyze_impl(str(synthetic_video), str(work))
+    assert analyzed["ok"] is True
+    compact = mcp_server.cut_transcript.fn(str(work), compact=True)
+    assert compact["ok"] is True
+    assert compact["compact"] is True
+    assert compact["next_offset"] is None
+    assert compact["read_progress"]["complete"] is True
+    assert compact["read_progress"]["read"] == compact["read_progress"]["total"]
+    assert compact["clips"]
+    assert len(compact["clips"]) == compact["total"]
+    for item in compact["clips"]:
+        assert set(item) <= {
+            "id",
+            "t0",
+            "t1",
+            "text",
+            "flags",
+            "rg",
+            "numbered_words",
+        }
+        assert {"id", "t0", "t1", "text", "flags", "rg"} <= set(item)
+        assert "words" not in item
+        assert "start_sec" not in item
+        if not item["flags"]:
+            assert "numbered_words" not in item
+    planned = mcp_server.cut_plan.fn(
+        str(work),
+        require_full_read=True,
+        inspect_long_gaps=False,
+    )
+    assert planned["ok"] is True
+
+    transcript_path = work / "transcript.json"
+    transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
+    transcript["clips"][0]["flags"] = ["RETAKE_CANDIDATE"]
+    transcript_path.write_text(
+        json.dumps(transcript, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    flagged = mcp_server.cut_transcript.fn(str(work), compact=True)
+    assert flagged["ok"] is True
+    assert flagged["clips"][0]["flags"] == ["RETAKE_CANDIDATE"]
+    assert flagged["clips"][0].get("numbered_words")
+
+
+def test_cut_plan_merge_mode_requires_add_params(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+) -> None:
+    del fake_models
+    work = tmp_path / "merge_error"
+    assert mcp_server._analyze_impl(str(synthetic_video), str(work))["ok"] is True
+    discard_error = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        discard_clip_ids=[0],
+    )
+    assert discard_error["ok"] is False
+    assert discard_error["error_code"] == "merge_mode_requires_add_params"
+    assert discard_error["fix_hint"]
+    trim_error = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        trim_clips=[
+            {
+                "clip_id": 0,
+                "trim_start_at_word_index": 0,
+                "expected_start_word": "abertura",
+            }
+        ],
+    )
+    assert trim_error["ok"] is False
+    assert trim_error["error_code"] == "merge_mode_requires_add_params"
+    word_error = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        discard_word_ids=[0],
+    )
+    assert word_error["ok"] is False
+    assert word_error["error_code"] == "merge_mode_requires_add_params"
+
+
+def test_cut_analyze_emits_vfr_warning_fresh_cached_and_sample_only(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del fake_models
+    real_ensure = mcp_server.ensure_analysis_assets
+
+    def vfr_ensure(
+        video_path: str | Path,
+        work_dir: str | Path,
+        *,
+        force: bool = False,
+    ) -> object:
+        assets = real_ensure(video_path, work_dir, force=force)
+        vfr_media = assets.media.model_copy(
+            update={
+                "is_vfr": True,
+                "r_frame_rate": "30/1",
+                "avg_frame_rate": "24/1",
+            }
+        )
+        (Path(work_dir) / "media.json").write_text(
+            vfr_media.model_dump_json(),
+            encoding="utf-8",
+        )
+        return replace(assets, media=vfr_media)
+
+    monkeypatch.setattr(mcp_server, "ensure_analysis_assets", vfr_ensure)
+    work = tmp_path / "vfr_work"
+    fresh = mcp_server._analyze_impl(str(synthetic_video), str(work))
+    assert fresh["ok"] is True
+    assert "VFR" in str(fresh["vfr_warning"])
+    cached = mcp_server._analyze_impl(str(synthetic_video), str(work))
+    assert cached["ok"] is True
+    assert cached["cached"] is True
+    assert "VFR" in str(cached["vfr_warning"])
+
+    sample_work = tmp_path / "vfr_sample"
+    sample = mcp_server._analyze_impl(
+        str(synthetic_video),
+        str(sample_work),
+        sample_only=True,
+    )
+    assert sample["ok"] is True
+    assert "VFR" in str(sample["vfr_warning"])
+
+
+def test_audio_only_analysis_and_export_hide_v1(
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+) -> None:
+    del fake_models
+    audio_path = tmp_path / "speech_only.wav"
+    sample_rate = 16000
+    duration = 4
+    samples = np.zeros(sample_rate * duration, dtype="<i2")
+    with wave.open(str(audio_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(samples.tobytes())
+    work = tmp_path / "audio_work"
+    analyzed = mcp_server._analyze_impl(str(audio_path), str(work))
+    assert analyzed["ok"] is True
+    manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["audio_only"] is True
+    compact = mcp_server.cut_transcript.fn(str(work), compact=True)
+    assert compact["ok"] is True
+    planned = mcp_server.cut_plan.fn(
+        str(work),
+        verify_audio=True,
+        inspect_long_gaps=False,
+    )
+    assert planned["ok"] is True
+    output = tmp_path / "audio_output"
+    exported = mcp_server._export_impl(
+        str(work),
+        str(output),
+        ["kdenlive"],
+        require_verify=True,
+    )
+    assert exported["ok"] is True
+    job = JobState.model_validate_json(
+        Path(exported["job_state_path"]).read_text(encoding="utf-8")
+    )
+    assert job.hide_v1 is True
+    assert Path(exported["kdenlive_final_path"]).is_file()
+    validate_kdenlive_file(Path(exported["kdenlive_final_path"]))
+
+def test_cut_plan_discard_word_ids_and_merge_add_remove_e2e(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+) -> None:
+    del fake_models
+    work = tmp_path / "discard_word_work"
+    assert mcp_server._analyze_impl(str(synthetic_video), str(work))["ok"] is True
+    compact = mcp_server.cut_transcript.fn(str(work), compact=True)
+    assert compact["ok"] is True
+    located = mcp_server.cut_locate_phrase.fn(str(work), "secreta")
+    assert located["ok"] is True
+    word_id = located["matches"][0]["word_id"]
+    assert isinstance(word_id, int)
+
+    planned = mcp_server.cut_plan.fn(
+        str(work),
+        discard_word_ids=[word_id],
+        inspect_long_gaps=False,
+    )
+    assert planned["ok"] is True
+    assert word_id in planned["dropped_word_ids"]
+    transcript = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    edited_words = [
+        word.word
+        for sentence in transcript.sentences
+        for word in sentence.words
+    ]
+    assert "secreta" not in edited_words
+
+    second_id = mcp_server.cut_locate_phrase.fn(
+        str(work), "unica"
+    )["matches"][0]["word_id"]
+    assert isinstance(second_id, int) and second_id != word_id
+    merged = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        add_discard_word_ids=[second_id],
+        inspect_long_gaps=False,
+    )
+    assert merged["ok"] is True
+    assert second_id in merged["dropped_word_ids"]
+    assert word_id in merged["dropped_word_ids"]
+    removed = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        remove_discard_word_ids=[second_id],
+        inspect_long_gaps=False,
+    )
+    assert removed["ok"] is True
+    assert second_id not in removed["dropped_word_ids"]
+    assert word_id in removed["dropped_word_ids"]
+
+
+def test_e2e_preserves_non_speech_audio_and_allows_discard(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del fake_models
+    base = _fake_transcribe(
+        np.zeros(16000, dtype=np.float32),
+        np.zeros(100, dtype=np.float64),
+    )
+
+    def transcribe_with_non_speech(*_args: object, **_kwargs: object) -> asr.AsrTranscriptionResult:
+        return asr.AsrTranscriptionResult(
+            words=list(base.words),
+            vad_probs_10ms=base.vad_probs_10ms,
+            non_speech_spans=[(48000, 60000, -18.0)],
+            language=base.language,
+            language_probability=base.language_probability,
+            duration_sec=base.duration_sec,
+            model_size=base.model_size,
+            device_used=base.device_used,
+            device_requested=base.device_requested,
+            compute_type=base.compute_type,
+            cuda_fallback_reason=None,
+            chunk_count=base.chunk_count,
+        )
+
+    monkeypatch.setattr(
+        mcp_server,
+        "transcribe_audio_batched",
+        transcribe_with_non_speech,
+    )
+    work = tmp_path / "non_speech_work"
+    analyzed = mcp_server._analyze_impl(str(synthetic_video), str(work))
+    assert analyzed["ok"] is True
+    assert analyzed["non_speech_clip_count"] >= 1
+    graph = models.WordGraph.model_validate_json(
+        (work / "word_graph.json").read_text(encoding="utf-8")
+    )
+    non_speech_clips = [
+        clip for clip in graph.clips if clip.kind == "non_speech_audio"
+    ]
+    assert non_speech_clips
+    non_speech_id = non_speech_clips[0].clip_id
+    assert mcp_server.cut_transcript.fn(str(work), compact=True)["ok"] is True
+    preserved = mcp_server.cut_plan.fn(
+        str(work),
+        inspect_long_gaps=False,
+    )
+    assert preserved["ok"] is True
+    non_speech_mid = 54000
+    assert any(
+        models.frame_to_sample(segment.source_in_frame, 30, 1)
+        <= non_speech_mid
+        <= models.frame_to_sample(segment.source_out_frame, 30, 1)
+        for segment in models.CutPlan.model_validate_json(
+            (work / "cut_plan.json").read_text(encoding="utf-8")
+        ).segments
+    )
+    discard = mcp_server.cut_plan.fn(
+        str(work),
+        discard_clip_ids=[non_speech_id],
+        inspect_long_gaps=False,
+    )
+    assert discard["ok"] is True
+    assert non_speech_id in discard["dropped_clip_ids"]
+    discarded_plan = models.CutPlan.model_validate_json(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    assert not any(
+        models.frame_to_sample(segment.source_in_frame, 30, 1)
+        <= non_speech_mid
+        <= models.frame_to_sample(segment.source_out_frame, 30, 1)
+        for segment in discarded_plan.segments
+    )
+

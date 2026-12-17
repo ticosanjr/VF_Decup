@@ -54,6 +54,7 @@ src/
     media.py
     models.py
     nle.py
+    phonetics.py
     planner.py
     reports.py
     setup_local.py
@@ -65,6 +66,7 @@ tests/
   test_graph_planner.py
   test_media_acoustic.py
   test_models.py
+  test_real_media_golden.py
   test_verify_nle.py
 AGENTS.md
 instalar_vf_cut.bat
@@ -75,6 +77,843 @@ vf-cut.bat
 ````
 
 # Files
+
+## File: src/vf_cut/phonetics.py
+````python
+"""Technical PT-BR/EN/IT phonetic normalization for MMS-300M alignment."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+_PT_DIGITS = (
+    "zero",
+    "um",
+    "dois",
+    "tres",
+    "quatro",
+    "cinco",
+    "seis",
+    "sete",
+    "oito",
+    "nove",
+    "dez",
+    "onze",
+    "doze",
+    "treze",
+    "quatorze",
+    "quinze",
+    "dezesseis",
+    "dezessete",
+    "dezoito",
+    "dezenove",
+)
+_PT_TENS = {
+    2: "vinte",
+    3: "trinta",
+    4: "quarenta",
+    5: "cinquenta",
+    6: "sessenta",
+    7: "setenta",
+    8: "oitenta",
+    9: "noventa",
+}
+_PT_HUNDREDS = {
+    1: "cento",
+    2: "duzentos",
+    3: "trezentos",
+    4: "quatrocentos",
+    5: "quinhentos",
+    6: "seiscentos",
+    7: "setecentos",
+    8: "oitocentos",
+    9: "novecentos",
+}
+
+_EN_DIGITS = (
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+)
+_EN_TENS = {
+    2: "twenty",
+    3: "thirty",
+    4: "forty",
+    5: "fifty",
+    6: "sixty",
+    7: "seventy",
+    8: "eighty",
+    9: "ninety",
+}
+
+_IT_DIGITS = (
+    "zero",
+    "uno",
+    "due",
+    "tre",
+    "quattro",
+    "cinque",
+    "sei",
+    "sette",
+    "otto",
+    "nove",
+    "dieci",
+    "undici",
+    "dodici",
+    "tredici",
+    "quattordici",
+    "quindici",
+    "sedici",
+    "diciassette",
+    "diciotto",
+    "diciannove",
+)
+_IT_TENS = {
+    2: "venti",
+    3: "trenta",
+    4: "quaranta",
+    5: "cinquanta",
+    6: "sessanta",
+    7: "settanta",
+    8: "ottanta",
+    9: "novanta",
+}
+
+_LETTER_NAMES_PT = {
+    "a": "a",
+    "b": "be",
+    "c": "ce",
+    "d": "de",
+    "e": "e",
+    "f": "efe",
+    "g": "ge",
+    "h": "aga",
+    "i": "i",
+    "j": "jota",
+    "k": "ca",
+    "l": "ele",
+    "m": "eme",
+    "n": "ene",
+    "o": "o",
+    "p": "pe",
+    "q": "que",
+    "r": "erre",
+    "s": "esse",
+    "t": "te",
+    "u": "u",
+    "v": "ve",
+    "w": "dabliu",
+    "x": "xis",
+    "y": "ipsilon",
+    "z": "ze",
+}
+_ACRONYMS = {
+    "MCP": "eme ce pe",
+    "API": "a pe i",
+    "LLM": "ele ele eme",
+    "OBS": "o be esse",
+    "SQL": "esse que ele",
+    "CPU": "ce pe u",
+    "GPU": "ge pe u",
+    "CLI": "ce ele i",
+    "SDK": "esse de ca",
+    "FPS": "efe pe esse",
+    "CSV": "ce esse ve",
+    "PDF": "pe de efe",
+    "HTML": "aga te eme ele",
+    "CSS": "ce esse esse",
+    "IA": "i a",
+    "AI": "ei ai",
+    "URL": "u erre ele",
+    "VRAM": "ve ram",
+    "JSON": "djeison",
+    "CUDA": "cuda",
+    "NLE": "ene ele e",
+    "XML": "xis eme ele",
+    "MP4": "eme pe quatro",
+    "WAV": "dabliu a ve",
+}
+
+_MONEY_BRL_RE = re.compile(r"R\$\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_MONEY_EUR_RE = re.compile(r"€\s*(\d+(?:\.\d+)?)")
+_MONEY_USD_RE = re.compile(r"\$\s*(\d+(?:\.\d+)?)")
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_VERSION_RE = re.compile(r"\b[vV](\d+(?:\.\d+)+)\b")
+_DECIMAL_RE = re.compile(r"(?<![\w.])(\d+\.\d+)(?![\w.])")
+_ACRONYM_RE = re.compile(r"\b[A-Z]{2,}[0-9]*\b")
+_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ]+(?:'[A-Za-zÀ-ÿ]+)*|[0-9]+")
+
+
+def _below_1000_pt(value: int) -> str:
+    if value < 20:
+        return _PT_DIGITS[value]
+    if value < 100:
+        ten, unit = divmod(value, 10)
+        if unit == 0:
+            return _PT_TENS[ten]
+        return f"{_PT_TENS[ten]} e {_PT_DIGITS[unit]}"
+    hundred, remainder = divmod(value, 100)
+    if hundred == 1:
+        if remainder == 0:
+            return "cem"
+        return f"cento e {_below_1000_pt(remainder)}"
+    prefix = _PT_HUNDREDS[hundred]
+    if remainder == 0:
+        return prefix
+    return f"{prefix} e {_below_1000_pt(remainder)}"
+
+
+def _number_pt(value: int) -> str:
+    if value < 1000:
+        return _below_1000_pt(value)
+    thousands, remainder = divmod(value, 1000)
+    prefix = "mil" if thousands == 1 else f"{_below_1000_pt(thousands)} mil"
+    if remainder == 0:
+        return prefix
+    separator = " e " if remainder < 100 or remainder % 100 == 0 else " "
+    return f"{prefix}{separator}{_below_1000_pt(remainder)}"
+
+
+def _below_1000_en(value: int) -> str:
+    if value < 20:
+        return _EN_DIGITS[value]
+    if value < 100:
+        ten, unit = divmod(value, 10)
+        if unit == 0:
+            return _EN_TENS[ten]
+        return f"{_EN_TENS[ten]} {_EN_DIGITS[unit]}"
+    hundred, remainder = divmod(value, 100)
+    prefix = f"{_EN_DIGITS[hundred]} hundred"
+    if remainder == 0:
+        return prefix
+    return f"{prefix} {_below_1000_en(remainder)}"
+
+
+def _number_en(value: int) -> str:
+    if value < 1000:
+        return _below_1000_en(value)
+    thousands, remainder = divmod(value, 1000)
+    prefix = (
+        "one thousand"
+        if thousands == 1
+        else f"{_below_1000_en(thousands)} thousand"
+    )
+    if remainder == 0:
+        return prefix
+    return f"{prefix} {_below_1000_en(remainder)}"
+
+
+def _below_1000_it(value: int) -> str:
+    if value < 20:
+        return _IT_DIGITS[value]
+    if value < 100:
+        ten, unit = divmod(value, 10)
+        prefix = _IT_TENS[ten]
+        if unit == 0:
+            return prefix
+        if unit in (1, 8):
+            prefix = prefix[:-1]
+        return prefix + _IT_DIGITS[unit]
+    hundred, remainder = divmod(value, 100)
+    prefix = "cento" if hundred == 1 else _IT_DIGITS[hundred] + "cento"
+    if remainder == 0:
+        return prefix
+    return prefix + _below_1000_it(remainder)
+
+
+def _number_it(value: int) -> str:
+    if value < 1000:
+        return _below_1000_it(value)
+    thousands, remainder = divmod(value, 1000)
+    prefix = "mille" if thousands == 1 else f"{_below_1000_it(thousands)}mila"
+    if remainder == 0:
+        return prefix
+    return prefix + _below_1000_it(remainder)
+
+
+def _language_code(language: str) -> str:
+    code = (language or "pt").strip().lower()[:2]
+    return code if code in {"pt", "en", "it"} else "pt"
+
+
+def _number_words(value: int, language: str) -> str:
+    code = _language_code(language)
+    if code == "en":
+        return _number_en(value)
+    if code == "it":
+        return _number_it(value)
+    return _number_pt(value)
+
+
+def _single_digit_word(digit: str, language: str) -> str:
+    return _number_words(int(digit), language)
+
+
+def _integer_words(raw: str, language: str) -> str:
+    code = _language_code(language)
+    digits = raw.strip() or "0"
+    if len(digits) > 4 or int(digits) > 9999:
+        return " ".join(_single_digit_word(character, code) for character in digits)
+    return _number_words(int(digits), code)
+
+
+def _decimal_words(raw: str, language: str) -> str:
+    code = _language_code(language)
+    whole, fraction = raw.split(".", 1)
+    whole_words = _integer_words(whole, code)
+    fraction_words = " ".join(
+        _single_digit_word(character, code) for character in fraction
+    )
+    separator = {"pt": "ponto", "en": "point", "it": "punto"}[code]
+    return f"{whole_words} {separator} {fraction_words}"
+
+
+def _number_phrase(raw: str, language: str) -> str:
+    if "." in raw:
+        return _decimal_words(raw, language)
+    return _integer_words(raw, language)
+
+
+def _replace_currency(text: str, language: str) -> str:
+    replacements = (
+        (_MONEY_BRL_RE, "reais"),
+        (_MONEY_EUR_RE, "euros"),
+        (_MONEY_USD_RE, "dolares"),
+    )
+    for pattern, label in replacements:
+        def replace(match: re.Match[str], suffix: str = label) -> str:
+            return f"{_number_phrase(match.group(1), language)} {suffix}"
+
+        text = pattern.sub(replace, text)
+    return text
+
+
+def _replace_acronyms(text: str) -> str:
+    def expand(match: re.Match[str]) -> str:
+        token = match.group(0)
+        mapped = _ACRONYMS.get(token)
+        if mapped is not None:
+            return mapped
+        parts: list[str] = []
+        for character in token:
+            if character.isdigit():
+                parts.append(_single_digit_word(character, "pt"))
+            else:
+                parts.append(
+                    _LETTER_NAMES_PT.get(character.lower(), character.lower())
+                )
+        return " ".join(parts)
+
+    return _ACRONYM_RE.sub(expand, text)
+
+
+def normalize_word_for_mms(text: str, language: str = "pt") -> str:
+    """Normalize technical text into MMS_FA's lowercase ASCII phonetic words.
+
+    Expands numbers (0..9999), decimals, versions, percentages, currencies and
+    technical acronyms, folds diacritics and keeps only ``[a-z']`` words
+    separated by single spaces. Pure punctuation returns an empty string.
+    """
+    code = _language_code(language)
+    raw = str(text or "").replace("’", "'").replace("‘", "'")
+    if not raw.strip():
+        return ""
+
+    raw = _replace_currency(raw, code)
+    raw = _PERCENT_RE.sub(
+        lambda match: f"{_number_phrase(match.group(1), code)} por cento",
+        raw,
+    )
+    raw = _VERSION_RE.sub(
+        lambda match: f"ve {_decimal_words(match.group(1), code)}",
+        raw,
+    )
+    raw = _DECIMAL_RE.sub(
+        lambda match: _decimal_words(match.group(1), code),
+        raw,
+    )
+    raw = _replace_acronyms(raw)
+
+    words: list[str] = []
+    for token in _TOKEN_RE.findall(raw):
+        if token.isdigit():
+            words.append(_integer_words(token, code))
+            continue
+        folded = unicodedata.normalize("NFKD", token.casefold())
+        cleaned = "".join(
+            character
+            for character in folded
+            if not unicodedata.combining(character)
+        )
+        cleaned = re.sub(r"[^a-z']+", "", cleaned)
+        if cleaned:
+            words.append(cleaned)
+    return " ".join(" ".join(words).split())
+````
+
+## File: tests/test_real_media_golden.py
+````python
+"""Opt-in golden smoke against real speech media and real ASR/MMS models."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import wave
+from pathlib import Path
+from typing import Any
+
+import pytest
+from vf_core.contracts import (
+    AudioEnvelope,
+    EditedTranscript,
+    JobState,
+)
+from vf_core.envelope import BaseTimeline
+from vf_core.kdenlive import validate_kdenlive_file
+from vf_core.melt import find_melt
+
+from vf_cut import mcp_server, models
+from vf_cut.media import probe_media
+
+VRAM_LIMIT_BYTES = int(10.5 * 1024**3)
+_MEDIA_SUFFIXES = {
+    ".mp4",
+    ".mkv",
+    ".mov",
+    ".webm",
+    ".m4v",
+    ".wav",
+    ".mp3",
+    ".m4a",
+}
+_SYNTHETIC_PAUSES_SEC = (0.8, 1.5)
+
+
+def _invoke(tool: Any, **kwargs: Any) -> dict[str, Any]:
+    fn = getattr(tool, "fn", tool)
+    result = fn(**kwargs)
+    if inspect.isawaitable(result):
+        result = asyncio.run(result)
+    assert isinstance(result, dict)
+    return result
+
+
+def _find_teste_rapido_media() -> Path | None:
+    candidates: list[Path] = []
+    repo_root = Path(__file__).resolve().parents[1]
+    for base in (Path.cwd() / "TesteRapido", repo_root / "TesteRapido"):
+        if not base.is_dir():
+            continue
+        candidates.extend(
+            sorted(
+                path
+                for path in base.rglob("*")
+                if path.is_file() and path.suffix.casefold() in _MEDIA_SUFFIXES
+            )
+        )
+        if candidates:
+            return candidates[0].resolve()
+    return None
+
+
+def _ffmpeg_has_flite() -> bool:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return False
+    try:
+        completed = subprocess.run(
+            [ffmpeg, "-hide_banner", "-filters"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return re.search(r"(?m)^\s*[A-Z.]+\s+flite\s+", completed.stdout) is not None
+
+
+def _run_ffmpeg(args: list[str]) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.fail(
+            "FFmpeg nao encontrado para gerar a midia golden sintetica. "
+            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> ou instale o FFmpeg."
+        )
+    try:
+        subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        pytest.fail(
+            "Falha ao gerar a midia golden sintetica via FFmpeg/flite: "
+            f"{exc.stderr.strip() or exc}. "
+            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> para usar uma midia real."
+        )
+
+
+def _write_silence_wav(path: Path, seconds: float, *, rate: int = 48000) -> None:
+    frames = int(round(seconds * rate))
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(b"\x00\x00" * frames)
+
+
+def _read_wav_pcm(path: Path) -> tuple[bytes, int]:
+    with wave.open(str(path), "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        frames = handle.readframes(handle.getnframes())
+    if channels != 1 or width != 2 or rate != 48000:
+        pytest.fail(
+            "WAV sintetico do golden precisa ser mono 16-bit 48 kHz "
+            f"(got channels={channels}, width={width}, rate={rate})."
+        )
+    return frames, rate
+
+
+def _generate_synthetic_video(output_path: Path) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None or not _ffmpeg_has_flite():
+        pytest.fail(
+            "FFmpeg sem o filtro flite para gerar fala sintetica e "
+            "VF_CUT_GOLDEN_VIDEO nao definido. "
+            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg "
+            "compilado com libflite."
+        )
+    with tempfile.TemporaryDirectory(
+        prefix="vf-cut-golden-",
+        dir=str(output_path.parent),
+    ) as temp_dir:
+        temp = Path(temp_dir)
+        speech_one = temp / "speech1.wav"
+        speech_two = temp / "speech2.wav"
+        _run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "flite=text='Golden media validation begins now.':voice=slt",
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(speech_one),
+            ]
+        )
+        _run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "flite=text='Second phrase confirms alignment end.':voice=slt",
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(speech_two),
+            ]
+        )
+        silence_short = temp / "silence_short.wav"
+        silence_long = temp / "silence_long.wav"
+        _write_silence_wav(silence_short, _SYNTHETIC_PAUSES_SEC[0])
+        _write_silence_wav(silence_long, _SYNTHETIC_PAUSES_SEC[1])
+        one, rate = _read_wav_pcm(speech_one)
+        two, _rate_two = _read_wav_pcm(speech_two)
+        short, _short_rate = _read_wav_pcm(silence_short)
+        long, _long_rate = _read_wav_pcm(silence_long)
+        combined = temp / "combined.wav"
+        with wave.open(str(combined), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(rate)
+            handle.writeframes(one + short + two + long)
+        duration_sec = (len(one) + len(short) + len(two) + len(long)) / (
+            2 * rate
+        )
+        _run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=black:s=320x180:r=30:d={duration_sec:.3f}",
+                "-i",
+                str(combined),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-shortest",
+                str(output_path),
+            ]
+        )
+    if not output_path.is_file() or output_path.stat().st_size <= 0:
+        pytest.fail(
+            "Midia golden sintetica nao foi gerada. "
+            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4>."
+        )
+    return output_path.resolve()
+
+
+def _resolve_golden_media(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> tuple[Path, str]:
+    env_value = os.environ.get("VF_CUT_GOLDEN_VIDEO", "").strip()
+    markexpr = str(getattr(request.config.option, "markexpr", "") or "")
+    normalized = markexpr.replace(" ", "")
+    explicitly_selected = (
+        "real_media" in normalized and "notreal_media" not in normalized
+    )
+    if env_value:
+        candidate = Path(env_value).expanduser()
+        if not candidate.is_file():
+            message = (
+                f"VF_CUT_GOLDEN_VIDEO aponta para arquivo inexistente: "
+                f"{candidate}. Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4>."
+            )
+            if explicitly_selected:
+                pytest.fail(message)
+            pytest.skip(message)
+        return candidate.resolve(), "env"
+
+    if not explicitly_selected:
+        pytest.skip(
+            "Golden real_media e opt-in: rode `uv run pytest -m real_media -s` "
+            "ou defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4>."
+        )
+
+    if _ffmpeg_has_flite():
+        return (
+            _generate_synthetic_video(tmp_path / "golden_synthetic.mp4"),
+            "flite",
+        )
+    sample = _find_teste_rapido_media()
+    if sample is not None:
+        return sample, "TesteRapido"
+    pytest.fail(
+        "FFmpeg sem filtro flite e nenhuma amostra em TesteRapido/. "
+        "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg com "
+        "libflite para gerar a fala sintetica do golden smoke."
+    )
+
+
+def _validate_state_artifacts(state_dir: Path) -> int:
+    assert state_dir.is_dir(), f"_dados/state ausente: {state_dir}"
+    validators: dict[str, Any] = {
+        "_job_state.json": JobState,
+        "_base_timeline.json": BaseTimeline,
+        "_edited_transcript.json": EditedTranscript,
+        "_source_transcript.json": EditedTranscript,
+        "_audio_envelope.json": AudioEnvelope,
+    }
+    validated = 0
+    for suffix, model_type in validators.items():
+        matches = sorted(state_dir.glob(f"*{suffix}"))
+        assert len(matches) == 1, (
+            f"artefato vf_core esperado {suffix} em {state_dir}: {matches}"
+        )
+        model_type.model_validate_json(
+            matches[0].read_text(encoding="utf-8-sig")
+        )
+        validated += 1
+    return validated
+
+
+@pytest.mark.real_media
+def test_real_media_golden_smoke(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> None:
+    media_path, source_kind = _resolve_golden_media(tmp_path, request)
+    work = tmp_path / "golden_work"
+    output = tmp_path / "golden_output"
+    print(
+        f"\n[real_media] fonte={source_kind} midia={media_path}"
+    )
+
+    health_started = time.perf_counter()
+    health = _invoke(mcp_server.cut_health, work_dir=str(work))
+    health_elapsed = time.perf_counter() - health_started
+    assert health.get("ok") is True, health
+    assert health.get("vad_ok") is True, health
+    aligner_info = health.get("aligner")
+    assert isinstance(aligner_info, dict), health
+    assert aligner_info.get("forward_ok") is True, aligner_info
+    print(f"[real_media] health={health_elapsed:.3f}s")
+
+    try:
+        import torch
+    except ImportError:
+        torch = None
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+    language = os.environ.get("VF_CUT_GOLDEN_LANGUAGE") or (
+        "en" if source_kind == "flite" else "pt"
+    )
+    model_size = os.environ.get("VF_CUT_GOLDEN_MODEL") or "large-v3"
+    analyze_started = time.perf_counter()
+    analyzed = _invoke(
+        mcp_server.cut_analyze,
+        video_path=str(media_path),
+        work_dir=str(work),
+        language=language,
+        model_size=model_size,
+    )
+    analyze_elapsed = time.perf_counter() - analyze_started
+    assert analyzed.get("ok") is True, analyzed
+    device_used = str(analyzed.get("device_used") or "").strip()
+    assert device_used, analyzed
+    peak_vram_gib: float | None = None
+    if torch is not None and torch.cuda.is_available():
+        peak_bytes = int(torch.cuda.max_memory_allocated())
+        peak_vram_gib = peak_bytes / (1024**3)
+        assert peak_bytes < VRAM_LIMIT_BYTES, (
+            f"Pico de VRAM {peak_vram_gib:.2f} GiB >= limite 10.5 GiB"
+        )
+    print(
+        f"[real_media] analyze={analyze_elapsed:.3f}s device={device_used} "
+        f"peak_vram={peak_vram_gib if peak_vram_gib is not None else 'n/a'}"
+    )
+
+    compact = _invoke(
+        mcp_server.cut_transcript,
+        work_dir=str(work),
+        compact=True,
+    )
+    assert compact.get("ok") is True, compact
+    assert compact.get("read_progress", {}).get("complete") is True, compact
+    assert compact.get("clips"), compact
+
+    plan_started = time.perf_counter()
+    planned = _invoke(
+        mcp_server.cut_plan,
+        work_dir=str(work),
+        word_gap_ms=40,
+        sentence_gap_ms=110,
+        min_cut_silence_ms=180,
+        verify_audio=True,
+    )
+    plan_elapsed = time.perf_counter() - plan_started
+    assert planned.get("ok") is True, planned
+    assert planned.get("verify_passed") is True, planned
+    verify_summary = planned.get("verify_summary")
+    assert isinstance(verify_summary, dict), planned
+    dead_count = int(verify_summary.get("dead_silences_count", -1))
+    assert dead_count == 0, verify_summary
+    plan = models.CutPlan.model_validate_json(
+        (work / "cut_plan.json").read_text(encoding="utf-8-sig")
+    )
+    print(
+        f"[real_media] plan={plan_elapsed:.3f}s "
+        f"edited={plan.edited_duration_sec:.3f}s "
+        f"segments={len(plan.segments)} dead_silences={dead_count}"
+    )
+
+    export_started = time.perf_counter()
+    exported = _invoke(
+        mcp_server.cut_export,
+        work_dir=str(work),
+        output_dir=str(output),
+        targets=["kdenlive"],
+    )
+    export_elapsed = time.perf_counter() - export_started
+    assert exported.get("ok") is True, exported
+    kdenlive_path = Path(str(exported.get("kdenlive_final_path") or ""))
+    assert kdenlive_path.is_file(), exported
+    kdenlive_report = validate_kdenlive_file(kdenlive_path)
+    assert int(kdenlive_report.get("video_clips", 0)) >= 1
+    state_dir = output / "_dados" / "state"
+    validated_artifacts = _validate_state_artifacts(state_dir)
+    assert validated_artifacts == 5
+    print(
+        f"[real_media] export={export_elapsed:.3f}s "
+        f"kdenlive={kdenlive_path.name} vf_core_artifacts={validated_artifacts}"
+    )
+
+    if find_melt() is not None:
+        melt_started = time.perf_counter()
+        preview = _invoke(
+            mcp_server.cut_export,
+            work_dir=str(work),
+            output_dir=str(output),
+            targets=["preview"],
+        )
+        melt_elapsed = time.perf_counter() - melt_started
+        assert preview.get("ok") is True, preview
+        preview_item = next(
+            (
+                item
+                for item in preview.get("outputs", [])
+                if isinstance(item, dict) and item.get("target") == "preview"
+            ),
+            None,
+        )
+        assert isinstance(preview_item, dict), preview
+        assert preview_item.get("valid") is True, preview_item
+        preview_path = Path(str(preview_item.get("path") or ""))
+        assert preview_path.is_file(), preview_item
+        preview_info = probe_media(preview_path)
+        assert preview_info.has_audio is True, preview_info
+        assert preview_info.width > 0 and preview_info.height > 0
+        source_fps = plan.media.fps_num / plan.media.fps_den
+        tolerance_sec = max(0.25, 2.0 / source_fps)
+        assert abs(preview_info.duration_sec - plan.edited_duration_sec) <= (
+            tolerance_sec
+        )
+        expected_frames = int(preview_item.get("expected_frames") or 0)
+        if expected_frames > 0:
+            assert abs(preview_info.total_frames - expected_frames) <= 2
+        print(f"[real_media] preview_melt={melt_elapsed:.3f}s")
+    else:
+        print("[real_media] melt ausente; render preview opt-in nao executado")
+````
 
 ## File: .opencode/commands/testarVFDecup.md
 ````markdown
@@ -347,40 +1186,66 @@ def find_valley_midpoint(
     )
 
 
+FRICATIVE_ENDINGS = ("s", "z", "x", "f", "v", "r", "ch", "sh", "th")
+VAD_LEFT_MIN_PROB = 0.35
+VAD_RIGHT_MIN_PROB = 0.25
+
+
+def _envelope_active_db(rms_db: np.ndarray, bin_index: int, threshold: float) -> bool:
+    if bin_index < 0 or bin_index >= rms_db.size:
+        return False
+    value = float(rms_db[bin_index])
+    return bool(np.isfinite(value) and value > threshold)
+
+
+def _vad_at_least(vad: np.ndarray | None, bin_index: int, minimum: float) -> bool:
+    if vad is None or bin_index < 0 or bin_index >= vad.size:
+        return False
+    value = float(vad[bin_index])
+    return bool(np.isfinite(value) and value >= minimum)
+
+
+def _ends_with_fricative(word: WordNode) -> bool:
+    normalized = (word.norm_text or word.text).strip().lower()
+    normalized = normalized.strip(".,!?;:\"'()[]{}")
+    return normalized.endswith(FRICATIVE_ENDINGS)
+
+
 def expand_word_acoustic_bounds(
     words: Sequence[WordNode],
     rms_db_10ms: np.ndarray,
     hf_rms_db_10ms: np.ndarray,
     *,
+    vad_probs_10ms: np.ndarray | None = None,
     noise_floor_db: float,
     hf_noise_floor_db: float,
     media_samples: int,
     max_expand_left_ms: int = 80,
     max_expand_right_ms: int = 160,
 ) -> list[WordNode]:
-    """Expand phonetic word bounds over active broadband or fricative bins."""
+    """Expand word bounds with an anti-breath left edge and fricative right edge.
+
+    The left edge only follows active broadband RMS and, when VAD probabilities
+    are provided, requires speech probability >= 0.35. Fricative-band energy is
+    never used to expand the left edge. The right edge follows broadband RMS or
+    active fricative-band energy when the normalized word ends in a fricative /
+    sibilant (or VAD confirms speech), preserving weak trailing ``/s/`` sounds
+    while avoiding breath/noise tails in non-fricative words.
+    """
     rms = np.asarray(rms_db_10ms, dtype=np.float64)
     hf_rms = np.asarray(hf_rms_db_10ms, dtype=np.float64)
     if rms.ndim != 1:
         raise ValueError("rms_db_10ms must be a 1-D array")
     if hf_rms.ndim != 1:
         raise ValueError("hf_rms_db_10ms must be a 1-D array")
+    vad: np.ndarray | None = None
+    if vad_probs_10ms is not None:
+        vad = np.asarray(vad_probs_10ms, dtype=np.float64)
+        if vad.ndim != 1:
+            raise ValueError("vad_probs_10ms must be a 1-D array")
 
     rms_threshold = float(noise_floor_db) + RMS_ACTIVE_MARGIN_DB
     hf_threshold = float(hf_noise_floor_db) + HF_ACTIVE_MARGIN_DB
-
-    def active(bin_index: int) -> bool:
-        if bin_index < 0:
-            return False
-        if bin_index < rms.size:
-            value = float(rms[bin_index])
-            if np.isfinite(value) and value > rms_threshold:
-                return True
-        if bin_index < hf_rms.size:
-            value = float(hf_rms[bin_index])
-            if np.isfinite(value) and value > hf_threshold:
-                return True
-        return False
 
     left_limit_bins = max(0, int(max_expand_left_ms) // 10)
     right_limit_bins = max(0, int(max_expand_right_ms) // 10)
@@ -392,6 +1257,7 @@ def expand_word_acoustic_bounds(
     for index, word in enumerate(words):
         start = int(word.phonetic_start_sample)
         end = int(word.phonetic_end_sample)
+        fricative_ending = _ends_with_fricative(word)
 
         left_floor = max(0, start - max_left_samples)
         if index > 0:
@@ -407,9 +1273,11 @@ def expand_word_acoustic_bounds(
 
         cursor = start
         used = 0
-        while used < left_limit_bins and cursor > 0:
+        while used < left_limit_bins and cursor > left_floor:
             bin_index = (cursor - 1) // BIN_SAMPLES_48K
-            if not active(bin_index):
+            if not _envelope_active_db(rms, bin_index, rms_threshold):
+                break
+            if vad is not None and not _vad_at_least(vad, bin_index, VAD_LEFT_MIN_PROB):
                 break
             candidate = max(bin_index * BIN_SAMPLES_48K, left_floor)
             if candidate >= cursor:
@@ -420,9 +1288,16 @@ def expand_word_acoustic_bounds(
 
         cursor = end
         used = 0
-        while used < right_limit_bins:
+        while used < right_limit_bins and cursor < right_ceiling:
             bin_index = cursor // BIN_SAMPLES_48K
-            if not active(bin_index):
+            right_active = _envelope_active_db(rms, bin_index, rms_threshold) or (
+                _envelope_active_db(hf_rms, bin_index, hf_threshold)
+                and (
+                    fricative_ending
+                    or _vad_at_least(vad, bin_index, VAD_RIGHT_MIN_PROB)
+                )
+            )
+            if not right_active:
                 break
             candidate = min((bin_index + 1) * BIN_SAMPLES_48K, right_ceiling)
             if candidate <= cursor:
@@ -590,6 +1465,7 @@ from uuid import uuid4
 import numpy as np
 
 from .models import ANALYSIS_SAMPLE_RATE, SAMPLE_RATE, WordNode
+from .phonetics import normalize_word_for_mms
 
 ALIGNER_BACKEND = "mms_fa"
 ALIGNER_CACHE_VERSION = "6.0"
@@ -597,7 +1473,8 @@ ALIGN_WINDOW_MAX_SEC = 60.0
 MIN_ALIGN_CONFIDENCE = 0.25
 ALIGN_PAD_SEC = 0.25
 ALIGNER_SAMPLE_RATE = ANALYSIS_SAMPLE_RATE
-ANCHOR_DRIFT_MAX_SEC = 1.5
+MAX_ALIGN_DRIFT_SEC = 1.5
+ANCHOR_DRIFT_MAX_SEC = MAX_ALIGN_DRIFT_SEC
 MMS_TOKEN_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyz'*"
 )
@@ -652,10 +1529,7 @@ def aligner_status() -> dict[str, object]:
     return result
 
 
-def unload_aligner_models() -> None:
-    """Drop cached aligner bundles and release CUDA memory when available."""
-    _BUNDLE_CACHE.clear()
-    gc.collect()
+def _empty_cuda_cache() -> None:
     try:
         import torch
     except ImportError:
@@ -669,204 +1543,25 @@ def unload_aligner_models() -> None:
             return
 
 
-def _number_pt(value: int) -> str:
-    digits = (
-        "zero",
-        "um",
-        "dois",
-        "tres",
-        "quatro",
-        "cinco",
-        "seis",
-        "sete",
-        "oito",
-        "nove",
-        "dez",
-        "onze",
-        "doze",
-        "treze",
-        "quatorze",
-        "quinze",
-        "dezesseis",
-        "dezessete",
-        "dezoito",
-        "dezenove",
+def unload_aligner_models() -> None:
+    """Drop cached aligner bundles and release CUDA memory when available."""
+    _BUNDLE_CACHE.clear()
+    gc.collect()
+    _empty_cuda_cache()
+
+
+def _is_cuda_oom(error: str | None) -> bool:
+    if not error:
+        return False
+    text = error.lower()
+    return "out of memory" in text or (
+        "cuda" in text and ("memory" in text or "oom" in text)
     )
-    tens = {
-        2: "vinte",
-        3: "trinta",
-        4: "quarenta",
-        5: "cinquenta",
-        6: "sessenta",
-        7: "setenta",
-        8: "oitenta",
-        9: "noventa",
-    }
-    hundreds = {
-        1: "cento",
-        2: "duzentos",
-        3: "trezentos",
-        4: "quatrocentos",
-        5: "quinhentos",
-        6: "seiscentos",
-        7: "setecentos",
-        8: "oitocentos",
-        9: "novecentos",
-    }
-    if 0 <= value < 20:
-        return digits[value]
-    if value < 100:
-        ten, remainder = divmod(value, 10)
-        if remainder == 0:
-            return tens[ten]
-        return tens[ten] + "e" + digits[remainder]
-    hundred, remainder = divmod(value, 100)
-    if hundred == 1 and remainder == 0:
-        return "cem"
-    prefix = hundreds[hundred]
-    if remainder == 0:
-        return prefix
-    return prefix + "e" + _number_pt(remainder)
-
-
-def _number_en(value: int) -> str:
-    digits = (
-        "zero",
-        "one",
-        "two",
-        "three",
-        "four",
-        "five",
-        "six",
-        "seven",
-        "eight",
-        "nine",
-        "ten",
-        "eleven",
-        "twelve",
-        "thirteen",
-        "fourteen",
-        "fifteen",
-        "sixteen",
-        "seventeen",
-        "eighteen",
-        "nineteen",
-    )
-    tens = {
-        2: "twenty",
-        3: "thirty",
-        4: "forty",
-        5: "fifty",
-        6: "sixty",
-        7: "seventy",
-        8: "eighty",
-        9: "ninety",
-    }
-    if 0 <= value < 20:
-        return digits[value]
-    if value < 100:
-        ten, remainder = divmod(value, 10)
-        if remainder == 0:
-            return tens[ten]
-        return tens[ten] + digits[remainder]
-    hundred, remainder = divmod(value, 100)
-    prefix = digits[hundred] + "hundred"
-    if remainder == 0:
-        return prefix
-    return prefix + _number_en(remainder)
-
-
-def _number_it(value: int) -> str:
-    digits = (
-        "zero",
-        "uno",
-        "due",
-        "tre",
-        "quattro",
-        "cinque",
-        "sei",
-        "sette",
-        "otto",
-        "nove",
-        "dieci",
-        "undici",
-        "dodici",
-        "tredici",
-        "quattordici",
-        "quindici",
-        "sedici",
-        "diciassette",
-        "diciotto",
-        "diciannove",
-    )
-    tens = {
-        2: "venti",
-        3: "trenta",
-        4: "quaranta",
-        5: "cinquanta",
-        6: "sessanta",
-        7: "settanta",
-        8: "ottanta",
-        9: "novanta",
-    }
-    if 0 <= value < 20:
-        return digits[value]
-    if value < 100:
-        ten, remainder = divmod(value, 10)
-        prefix = tens[ten]
-        if remainder == 0:
-            return prefix
-        if remainder in (1, 8):
-            prefix = prefix[:-1]
-        return prefix + digits[remainder]
-    hundred, remainder = divmod(value, 100)
-    prefix = "cento" if hundred == 1 else digits[hundred] + "cento"
-    if remainder == 0:
-        return prefix
-    return prefix + _number_it(remainder)
-
-
-def _number_to_words(value: int, language: str) -> str:
-    converter = {
-        "pt": _number_pt,
-        "en": _number_en,
-        "it": _number_it,
-    }.get(language, _number_pt)
-    if 0 <= value <= 999:
-        return converter(value)
-    return "".join(converter(int(digit)) for digit in str(value))
 
 
 def normalize_token_for_mms(text: str, language: str = "pt") -> str:
-    """Normalize a token to MMS_FA's ASCII lowercase character dictionary."""
-    lang = (language or "pt").lower()[:2]
-    folded = unicodedata.normalize("NFKD", str(text).casefold())
-    folded = "".join(
-        character
-        for character in folded
-        if not unicodedata.combining(character)
-    )
-    parts: list[str] = []
-    index = 0
-    while index < len(folded):
-        character = folded[index]
-        if character.isdigit():
-            end = index
-            while end < len(folded) and folded[end].isdigit():
-                end += 1
-            digits = folded[index:end]
-            try:
-                number = int(digits)
-            except ValueError:
-                index = end
-                continue
-            parts.append(_number_to_words(number, lang))
-            index = end
-            continue
-        if character in MMS_TOKEN_CHARS:
-            parts.append(character)
-        index += 1
-    return "".join(parts)
+    """Compatibility helper: phonetics normalization without word spaces."""
+    return normalize_word_for_mms(text, language).replace(" ", "")
 
 
 def _fold_ascii(text: str) -> str:
@@ -1067,7 +1762,7 @@ def _forward_emissions(
             import torch
 
             tensor = torch.from_numpy(waveform).unsqueeze(0)
-            target = _model_device(model) or device
+            target = device or _model_device(model)
             if target:
                 try:
                     tensor = tensor.to(target)
@@ -1175,6 +1870,8 @@ def _tokenize_word(
     ids: list[int] = []
     if vocab is not None:
         for character in normalized:
+            if character.isspace():
+                continue
             token_id = vocab.get(character)
             if token_id is None:
                 token_id = vocab.get(character.upper())
@@ -1183,10 +1880,13 @@ def _tokenize_word(
                     ids.append(int(token_id))
         return ids
     if tokenize_fn is not None:
+        compact = normalized.replace(" ", "")
+        if not compact:
+            return []
         try:
-            raw = tokenize_fn(normalized)
+            raw = tokenize_fn(compact)
         except TypeError:
-            raw = tokenize_fn([normalized])
+            raw = tokenize_fn([compact])
         return [
             token_id
             for token_id in _flatten_ids(raw)
@@ -1466,14 +2166,8 @@ def _read_cache(path: Path, signature: str) -> list[WordNode] | None:
         return None
 
 
-def _write_cache(path: Path, signature: str, words: Sequence[WordNode]) -> None:
+def _write_json_atomic(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "version": ALIGNER_CACHE_VERSION,
-        "backend": ALIGNER_BACKEND,
-        "signature": signature,
-        "words": [word.model_dump(mode="json") for word in words],
-    }
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
         temporary.write_text(
@@ -1483,6 +2177,43 @@ def _write_cache(path: Path, signature: str, words: Sequence[WordNode]) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _write_cache(path: Path, signature: str, words: Sequence[WordNode]) -> None:
+    _write_json_atomic(
+        path,
+        {
+            "version": ALIGNER_CACHE_VERSION,
+            "backend": ALIGNER_BACKEND,
+            "signature": signature,
+            "words": [word.model_dump(mode="json") for word in words],
+        },
+    )
+
+
+def _compat_entries(words: Sequence[WordNode]) -> dict[str, list[dict[str, object]]]:
+    entries: dict[str, list[dict[str, object]]] = {}
+    for word in words:
+        key = str(max(0, int(word.clip_id)))
+        entries.setdefault(key, []).append(
+            {
+                "index": int(word.word_id),
+                "text": word.text,
+                "start_sample": int(word.phonetic_start_sample),
+                "end_sample": int(word.phonetic_end_sample),
+            }
+        )
+    return entries
+
+
+def _write_compat_cache(path: Path, words: Sequence[WordNode]) -> None:
+    _write_json_atomic(
+        path,
+        {
+            "version": ALIGNER_CACHE_VERSION,
+            "entries": _compat_entries(words),
+        },
+    )
 
 
 def _align_window(
@@ -1501,70 +2232,78 @@ def _align_window(
     total_samples: int,
 ) -> tuple[dict[int, WordNode], str | None]:
     waveform = audio_16k[slice_start:slice_end]
-    if waveform.size == 0:
-        return {}, None
-    if all(not norm_tokens[index] for index in indices):
-        return {}, None
+    emissions: np.ndarray | None = None
+    log_probs: np.ndarray | None = None
     try:
-        emissions = _forward_emissions(bundle.model, waveform, device)
-    except Exception as exc:
-        return {}, f"{type(exc).__name__}: {exc}"
-    log_probs = _log_softmax(emissions)
-    vocab_size = log_probs.shape[1]
-    blank_id = _choose_blank_id(blank_hint, vocab, vocab_size)
-    token_ids: list[int] = []
-    per_word: dict[int, tuple[int, int]] = {}
-    for index in indices:
-        word_tokens = _tokenize_word(
-            norm_tokens[index],
-            vocab=vocab,
-            tokenize_fn=tokenize_fn,
-            blank_id=blank_id,
-            vocab_size=vocab_size,
-        )
-        start_offset = len(token_ids)
-        token_ids.extend(word_tokens)
-        per_word[index] = (start_offset, len(word_tokens))
-    if not token_ids:
-        return {}, None
-    aligned = _forced_align_tokens(log_probs, token_ids, blank_id)
-    if aligned is None:
-        return {}, None
-    spans, token_scores = aligned
-    frame_count = log_probs.shape[0]
-    frame_samples_16k = waveform.size / frame_count
-    drift_limit = int(round(ANCHOR_DRIFT_MAX_SEC * SAMPLE_RATE))
-    aligned_nodes: dict[int, WordNode] = {}
-    for index in indices:
-        offset, count = per_word[index]
-        if count <= 0:
-            continue
-        start_frame = spans[offset][0]
-        end_frame = spans[offset + count - 1][1]
-        start_16k = slice_start + start_frame * frame_samples_16k
-        end_16k = slice_start + end_frame * frame_samples_16k
-        aligned_start = int(round(start_16k * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
-        aligned_end = int(round(end_16k * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
-        aligned_start = max(0, min(aligned_start, max(0, total_samples - 1)))
-        aligned_end = max(aligned_start + 1, min(aligned_end, total_samples))
-        score = float(np.mean(token_scores[offset : offset + count]))
-        anchor_start, anchor_end = _anchor_bounds(words[index], total_samples)
-        drift = max(
-            abs(aligned_start - anchor_start),
-            abs(aligned_end - anchor_end),
-        )
-        if score < MIN_ALIGN_CONFIDENCE or drift > drift_limit:
-            continue
-        aligned_nodes[index] = _word_to_node(
-            words[index],
-            index,
-            norm_text=norm_tokens[index],
-            start_sample=aligned_start,
-            end_sample=aligned_end,
-            align_score=score,
-            align_source="mms",
-        )
-    return aligned_nodes, None
+        if waveform.size == 0:
+            return {}, None
+        if all(not norm_tokens[index] for index in indices):
+            return {}, None
+        try:
+            emissions = _forward_emissions(bundle.model, waveform, device)
+        except Exception as exc:
+            return {}, f"{type(exc).__name__}: {exc}"
+        log_probs = _log_softmax(emissions)
+        vocab_size = log_probs.shape[1]
+        blank_id = _choose_blank_id(blank_hint, vocab, vocab_size)
+        token_ids: list[int] = []
+        per_word: dict[int, tuple[int, int]] = {}
+        for index in indices:
+            word_tokens = _tokenize_word(
+                norm_tokens[index],
+                vocab=vocab,
+                tokenize_fn=tokenize_fn,
+                blank_id=blank_id,
+                vocab_size=vocab_size,
+            )
+            start_offset = len(token_ids)
+            token_ids.extend(word_tokens)
+            per_word[index] = (start_offset, len(word_tokens))
+        if not token_ids:
+            return {}, None
+        aligned = _forced_align_tokens(log_probs, token_ids, blank_id)
+        if aligned is None:
+            return {}, None
+        spans, token_scores = aligned
+        frame_count = log_probs.shape[0]
+        frame_samples_16k = waveform.size / frame_count
+        drift_limit_samples = MAX_ALIGN_DRIFT_SEC * SAMPLE_RATE
+        aligned_nodes: dict[int, WordNode] = {}
+        for index in indices:
+            offset, count = per_word[index]
+            if count <= 0:
+                continue
+            start_frame = spans[offset][0]
+            end_frame = spans[offset + count - 1][1]
+            start_16k = slice_start + start_frame * frame_samples_16k
+            end_16k = slice_start + end_frame * frame_samples_16k
+            aligned_start = int(round(start_16k * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
+            aligned_end = int(round(end_16k * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
+            aligned_start = max(0, min(aligned_start, max(0, total_samples - 1)))
+            aligned_end = max(aligned_start + 1, min(aligned_end, total_samples))
+            score = float(np.mean(token_scores[offset : offset + count]))
+            anchor_start, anchor_end = _anchor_bounds(words[index], total_samples)
+            aligned_mid = (aligned_start + aligned_end) / 2.0
+            whisper_mid = (anchor_start + anchor_end) / 2.0
+            if (
+                score < MIN_ALIGN_CONFIDENCE
+                or abs(aligned_mid - whisper_mid) > drift_limit_samples
+            ):
+                continue
+            aligned_nodes[index] = _word_to_node(
+                words[index],
+                index,
+                norm_text=norm_tokens[index],
+                start_sample=aligned_start,
+                end_sample=aligned_end,
+                align_score=score,
+                align_source="mms",
+            )
+        return aligned_nodes, None
+    finally:
+        del waveform, emissions, log_probs
+        if str(device).lower().startswith("cuda"):
+            _empty_cuda_cache()
 
 
 def align_words_global(
@@ -1585,7 +2324,8 @@ def align_words_global(
         raise ValueError("audio_16k must be one-dimensional")
     total_samples = int(round(audio.size * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
     signature = _cache_signature(word_list, audio, language)
-    cache_path = (Path(work_dir) / "aligned_words.json") if work_dir is not None else None
+    work = Path(work_dir) if work_dir is not None else None
+    cache_path = (work / "mms_aligned_words.json") if work is not None else None
     if cache_path is not None:
         cached = _read_cache(cache_path, signature)
         if cached is not None:
@@ -1604,12 +2344,13 @@ def align_words_global(
 
     vocab, tokenize_fn, blank_hint = _resolve_tokenizer(bundle)
     norm_tokens = [
-        normalize_token_for_mms(str(_attribute(word, "text", "") or ""), language)
+        normalize_word_for_mms(str(_attribute(word, "text", "") or ""), language)
         for word in word_list
     ]
     windows = _group_windows(word_list, int(audio.size), total_samples)
     aligned_by_index: dict[int, WordNode] = {}
     last_error: str | None = None
+    active_device = target_device
     for indices, slice_start, slice_end in windows:
         window_aligned, error = _align_window(
             word_list,
@@ -1622,9 +2363,29 @@ def align_words_global(
             vocab=vocab,
             tokenize_fn=tokenize_fn,
             blank_hint=blank_hint,
-            device=target_device,
+            device=active_device,
             total_samples=total_samples,
         )
+        if (
+            error is not None
+            and active_device.lower().startswith("cuda")
+            and _is_cuda_oom(error)
+        ):
+            active_device = "cpu"
+            window_aligned, error = _align_window(
+                word_list,
+                indices,
+                norm_tokens,
+                audio_16k=audio,
+                slice_start=slice_start,
+                slice_end=slice_end,
+                bundle=bundle,
+                vocab=vocab,
+                tokenize_fn=tokenize_fn,
+                blank_hint=blank_hint,
+                device="cpu",
+                total_samples=total_samples,
+            )
         if error is not None:
             last_error = error
         aligned_by_index.update(window_aligned)
@@ -1674,8 +2435,9 @@ def align_words_global(
         )
         previous_end = end
 
-    if cache_path is not None:
-        _write_cache(cache_path, signature, monotonic_nodes)
+    if work is not None:
+        _write_cache(work / "mms_aligned_words.json", signature, monotonic_nodes)
+        _write_compat_cache(work / "aligned_words.json", monotonic_nodes)
     return monotonic_nodes, last_error
 
 
@@ -1731,6 +2493,7 @@ def probe_aligner(
 from __future__ import annotations
 
 import gc
+import inspect
 import re
 import threading
 import unicodedata
@@ -1753,6 +2516,9 @@ except ImportError:  # pragma: no cover - exercised only without the dependency
 MACRO_CHUNK_MAX_SEC = 28.0
 VAD_SPLIT_SILENCE_SEC = 1.2
 VAD_PAD_SEC = 0.20
+MACRO_CHUNK_OVERLAP_SEC = 0.50
+BREATH_SPLIT_MIN_MS = 120
+BREATH_MAX_VAD_PROB = 0.20
 DEFAULT_CUDA_BATCH_SIZE = 8
 DEFAULT_CPU_BATCH_SIZE = 4
 ASR_SAMPLE_RATE = ANALYSIS_SAMPLE_RATE
@@ -1774,6 +2540,20 @@ _PROMPT_PREFIXES = {
     "es": "Tema y términos de este video:",
 }
 _PROMPT_MAX_CHARS = 850
+
+
+@dataclass(frozen=True)
+class MacroChunk:
+    start_sample_16k: int
+    end_sample_16k: int
+    overlap_left_samples: int = 0
+    overlap_right_samples: int = 0
+
+    def __iter__(self):
+        """Compatibility tuple yielding 48 kHz boundaries for legacy callers."""
+        scale = SAMPLE_RATE // ASR_SAMPLE_RATE
+        yield self.start_sample_16k * scale
+        yield self.end_sample_16k * scale
 
 
 @dataclass
@@ -2059,17 +2839,68 @@ def _detect_non_speech_spans(
     return spans
 
 
+def _find_breath_split_bin(
+    vad: np.ndarray,
+    start_bin: int,
+    end_bin: int,
+) -> int | None:
+    window_start = start_bin + int(round(18.0 * 100.0))
+    window_end = min(end_bin, start_bin + int(round(MACRO_CHUNK_MAX_SEC * 100.0)))
+    if window_end <= window_start:
+        return None
+    min_breath_bins = max(1, int(round(BREATH_SPLIT_MIN_MS / 10.0)))
+    for run_start, run_end in _find_low_runs(vad < BREATH_MAX_VAD_PROB):
+        clipped_start = max(run_start, window_start)
+        clipped_end = min(run_end, window_end)
+        if clipped_end - clipped_start >= min_breath_bins:
+            return (clipped_start + clipped_end) // 2
+    return None
+
+
 def _split_long_region(
     start_bin: int,
     end_bin: int,
+    vad: np.ndarray,
     rms_db: np.ndarray,
-    max_bins: int,
-) -> list[tuple[int, int]]:
-    chunks: list[tuple[int, int]] = []
-    cursor = start_bin
-    while end_bin - cursor > max_bins:
-        search_start = cursor + int(round(20.0 * 100.0))
-        search_end = min(cursor + max_bins, end_bin)
+    *,
+    total_samples_16k: int,
+) -> list[MacroChunk]:
+    max_bins = max(1, int(round(MACRO_CHUNK_MAX_SEC * 100.0)))
+    overlap_bins = max(
+        1,
+        int(round(MACRO_CHUNK_OVERLAP_SEC * 100.0)),
+    )
+    half_left_overlap = overlap_bins // 2
+    half_right_overlap = overlap_bins - half_left_overlap
+    chunks: list[MacroChunk] = []
+    queue: list[tuple[int, int, int]] = [(start_bin, end_bin, 0)]
+    while queue:
+        current_start, current_end, left_overlap_samples = queue.pop(0)
+        if current_end <= current_start:
+            continue
+        duration_bins = current_end - current_start
+        if duration_bins <= max_bins:
+            start_16k = min(total_samples_16k, current_start * BIN_SAMPLES_16K)
+            end_16k = min(total_samples_16k, current_end * BIN_SAMPLES_16K)
+            if end_16k > start_16k:
+                chunks.append(
+                    MacroChunk(
+                        start_sample_16k=start_16k,
+                        end_sample_16k=end_16k,
+                        overlap_left_samples=left_overlap_samples,
+                        overlap_right_samples=0,
+                    )
+                )
+            continue
+
+        breath_bin = _find_breath_split_bin(vad, current_start, current_end)
+        if breath_bin is not None:
+            queue.append((current_start, breath_bin, left_overlap_samples))
+            queue.append((breath_bin, current_end, 0))
+            continue
+
+        search_start = current_start + int(round(22.0 * 100.0))
+        search_end = min(current_end, current_start + max_bins)
         split_bin = (search_start + search_end) // 2
         if rms_db.size > 0 and search_end > search_start:
             window_start = min(search_start, rms_db.size)
@@ -2079,11 +2910,35 @@ def _split_long_region(
                 finite = np.where(np.isfinite(window), window, np.inf)
                 if bool(np.any(np.isfinite(finite))):
                     split_bin = window_start + int(np.argmin(finite))
-        split_bin = max(cursor + 1, min(split_bin, end_bin - 1))
-        chunks.append((cursor, split_bin))
-        cursor = split_bin
-    if end_bin > cursor:
-        chunks.append((cursor, end_bin))
+        split_bin = max(current_start + 1, min(split_bin, current_end - 1))
+        left_end_bin = min(
+            current_end,
+            split_bin + half_left_overlap,
+            current_start + max_bins,
+        )
+        if left_end_bin <= current_start:
+            left_end_bin = min(current_end, current_start + 1)
+        right_start_bin = max(
+            current_start,
+            min(split_bin - half_right_overlap, current_end - 1),
+        )
+        overlap_bins_actual = max(0, left_end_bin - right_start_bin)
+        overlap_samples = overlap_bins_actual * BIN_SAMPLES_16K
+        left_start_16k = min(
+            total_samples_16k,
+            current_start * BIN_SAMPLES_16K,
+        )
+        left_end_16k = min(total_samples_16k, left_end_bin * BIN_SAMPLES_16K)
+        if left_end_16k > left_start_16k:
+            chunks.append(
+                MacroChunk(
+                    start_sample_16k=left_start_16k,
+                    end_sample_16k=left_end_16k,
+                    overlap_left_samples=left_overlap_samples,
+                    overlap_right_samples=overlap_samples,
+                )
+            )
+        queue.append((right_start_bin, current_end, overlap_samples))
     return chunks
 
 
@@ -2093,8 +2948,8 @@ def build_macro_chunks(
     rms_db_10ms: np.ndarray,
     *,
     noise_floor_db: float,
-) -> tuple[list[tuple[int, int]], list[tuple[int, int, float]]]:
-    """Pack continuous VAD speech into <=28 s macro-chunks and flag loud noise."""
+) -> tuple[list[MacroChunk], list[tuple[int, int, float]]]:
+    """Build <=28 s VAD macro-chunks with breath split or safe 0.50 s overlap."""
     del noise_floor_db
     audio = np.asarray(audio_16k, dtype=np.float32)
     if audio.ndim != 1:
@@ -2108,7 +2963,7 @@ def build_macro_chunks(
     if bin_count <= 0:
         return [], []
     vad = vad[:bin_count]
-    total_48k = int(audio.size) * SAMPLE_RATE // ASR_SAMPLE_RATE
+    total_samples_16k = int(audio.size)
 
     non_speech_spans = _detect_non_speech_spans(vad, rms, bin_count)
 
@@ -2142,20 +2997,140 @@ def build_macro_chunks(
         else:
             padded_regions.append((padded_start, padded_end))
 
-    max_bins = int(round(MACRO_CHUNK_MAX_SEC * 100.0))
-    chunks: list[tuple[int, int]] = []
+    chunks: list[MacroChunk] = []
     for region_start, region_end in padded_regions:
-        for start_bin, end_bin in _split_long_region(
-            region_start,
-            region_end,
-            rms,
-            max_bins,
-        ):
-            start_sample = min(total_48k, start_bin * BIN_SAMPLES_48K)
-            end_sample = min(total_48k, end_bin * BIN_SAMPLES_48K)
-            if end_sample > start_sample:
-                chunks.append((start_sample, end_sample))
+        chunks.extend(
+            _split_long_region(
+                region_start,
+                region_end,
+                vad,
+                rms,
+                total_samples_16k=total_samples_16k,
+            )
+        )
     return chunks, non_speech_spans
+
+
+def _dedupe_word_key(text: str) -> str:
+    folded = _fold_text(text)
+    return "".join(_WORD_RE.findall(folded))
+
+
+def _word_midpoint_samples(word: object) -> float:
+    raw_start = getattr(word, "start_sample", 0)
+    raw_end = getattr(word, "end_sample", raw_start)
+    try:
+        start = float(raw_start)
+    except (TypeError, ValueError):
+        start = 0.0
+    try:
+        end = float(raw_end)
+    except (TypeError, ValueError):
+        end = start
+    return (start + max(start, end)) / 2.0
+
+
+def deduplicate_overlap_words(
+    chunk_results: Sequence[tuple[MacroChunk, list[RawAsrWord]]],
+) -> list[RawAsrWord]:
+    """Remove duplicate words inside chunk overlap zones preserving context."""
+    if not chunk_results:
+        return []
+    if len(chunk_results) == 1:
+        return sorted(
+            chunk_results[0][1],
+            key=lambda word: int(getattr(word, "start_sample", 0)),
+        )
+    alive = [
+        [True for _ in words]
+        for _chunk, words in chunk_results
+    ]
+    scale = SAMPLE_RATE // ASR_SAMPLE_RATE
+    max_time_jitter = int(round(0.25 * SAMPLE_RATE))
+    for index in range(len(chunk_results) - 1):
+        left_chunk, left_words = chunk_results[index]
+        right_chunk, right_words = chunk_results[index + 1]
+        zone_start = max(
+            left_chunk.start_sample_16k,
+            right_chunk.start_sample_16k,
+        ) * scale
+        zone_end = min(
+            left_chunk.end_sample_16k,
+            right_chunk.end_sample_16k,
+        ) * scale
+        if zone_end <= zone_start:
+            continue
+        left_candidates = [
+            word_index
+            for word_index, word in enumerate(left_words)
+            if alive[index][word_index]
+            and zone_start <= _word_midpoint_samples(word) <= zone_end
+        ]
+        right_candidates = [
+            word_index
+            for word_index, word in enumerate(right_words)
+            if alive[index + 1][word_index]
+            and zone_start <= _word_midpoint_samples(word) <= zone_end
+        ]
+        used_right: set[int] = set()
+        for left_index in left_candidates:
+            left_word = left_words[left_index]
+            left_key = _dedupe_word_key(str(getattr(left_word, "text", "")))
+            left_mid = _word_midpoint_samples(left_word)
+            best_right: int | None = None
+            best_delta = float("inf")
+            for right_index in right_candidates:
+                if right_index in used_right:
+                    continue
+                right_word = right_words[right_index]
+                right_key = _dedupe_word_key(
+                    str(getattr(right_word, "text", ""))
+                )
+                if left_key != right_key:
+                    continue
+                right_mid = _word_midpoint_samples(right_word)
+                delta = abs(left_mid - right_mid)
+                intervals_overlap = (
+                    min(
+                        float(getattr(left_word, "end_sample", left_mid)),
+                        float(getattr(right_word, "end_sample", right_mid)),
+                    )
+                    > max(
+                        float(getattr(left_word, "start_sample", left_mid)),
+                        float(getattr(right_word, "start_sample", right_mid)),
+                    )
+                )
+                if intervals_overlap or delta <= max_time_jitter:
+                    if delta < best_delta:
+                        best_delta = delta
+                        best_right = right_index
+            if best_right is None:
+                continue
+            used_right.add(best_right)
+            right_mid = _word_midpoint_samples(right_words[best_right])
+            left_distance = left_mid - left_chunk.start_sample_16k * scale
+            right_distance = (
+                right_chunk.end_sample_16k * scale - right_mid
+            )
+            if right_distance > left_distance:
+                alive[index][left_index] = False
+            else:
+                alive[index + 1][best_right] = False
+
+    kept: list[tuple[int, int, int, RawAsrWord]] = []
+    for chunk_index, (_chunk, words) in enumerate(chunk_results):
+        for word_index, word in enumerate(words):
+            if alive[chunk_index][word_index]:
+                kept.append(
+                    (
+                        int(getattr(word, "start_sample", 0)),
+                        chunk_index,
+                        word_index,
+                        word,
+                    )
+                )
+    kept.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in kept]
 
 
 def _get_value(obj: object, name: str, default: object = None) -> object:
@@ -2223,9 +3198,31 @@ def _segment_word_count(segment: object, words: list[object]) -> int:
     return len(_WORD_RE.findall(text))
 
 
+def _supported_transcribe_kwargs(
+    method: object,
+    candidates: dict[str, object],
+) -> dict[str, object]:
+    try:
+        signature = inspect.signature(method)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return dict(candidates)
+    parameters = signature.parameters
+    accepts_var_keyword = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    if accepts_var_keyword:
+        return dict(candidates)
+    return {
+        key: value
+        for key, value in candidates.items()
+        if key in parameters
+    }
+
+
 def _run_transcriber(
     audio_16k: np.ndarray,
-    chunks: Sequence[tuple[int, int]],
+    chunks: Sequence[MacroChunk],
     vad_probs_10ms: np.ndarray,
     *,
     language: str,
@@ -2251,18 +3248,15 @@ def _run_transcriber(
     batch_size = (
         DEFAULT_CUDA_BATCH_SIZE if device == "cuda" else DEFAULT_CPU_BATCH_SIZE
     )
-    words: list[RawAsrWord] = []
+    chunk_results: list[tuple[MacroChunk, list[RawAsrWord]]] = []
+    total_samples = int(
+        round(audio_16k.size * SAMPLE_RATE / ASR_SAMPLE_RATE)
+    )
     detected_language = language or ""
     language_probability = 0.0
-    for chunk_index, (chunk_start_48k, chunk_end_48k) in enumerate(chunks):
-        start_16k = max(
-            0,
-            int(round(chunk_start_48k * ASR_SAMPLE_RATE / SAMPLE_RATE)),
-        )
-        end_16k = min(
-            audio_16k.size,
-            int(round(chunk_end_48k * ASR_SAMPLE_RATE / SAMPLE_RATE)),
-        )
+    for chunk_index, chunk in enumerate(chunks):
+        start_16k = max(0, min(int(chunk.start_sample_16k), audio_16k.size))
+        end_16k = max(start_16k, min(int(chunk.end_sample_16k), audio_16k.size))
         if end_16k <= start_16k:
             continue
         chunk_audio = np.asarray(
@@ -2270,18 +3264,18 @@ def _run_transcriber(
             dtype=np.float32,
         )
         chunk_offset_sec = start_16k / ASR_SAMPLE_RATE
-        kwargs: dict[str, object] = {
+        chunk_words: list[RawAsrWord] = []
+        candidates: dict[str, object] = {
             "language": language or None,
             "word_timestamps": True,
             "condition_on_previous_text": False,
-            "vad_filter": False,
-            "beam_size": 5,
             "hotwords": hotwords,
         }
         if initial_prompt and chunk_index == 0:
-            kwargs["initial_prompt"] = initial_prompt
+            candidates["initial_prompt"] = initial_prompt
         if use_pipeline:
-            kwargs["batch_size"] = batch_size
+            candidates["batch_size"] = batch_size
+        kwargs = _supported_transcribe_kwargs(transcriber.transcribe, candidates)
         segments, info = transcriber.transcribe(chunk_audio, **kwargs)
         if info is not None:
             info_language = _get_value(info, "language", None)
@@ -2346,10 +3340,9 @@ def _run_transcriber(
                 global_end = max(global_start, chunk_offset_sec + word_end)
                 start_sample = int(round(global_start * SAMPLE_RATE))
                 end_sample = int(round(global_end * SAMPLE_RATE))
-                total_samples = int(round(audio_16k.size * SAMPLE_RATE / ASR_SAMPLE_RATE))
                 start_sample = max(0, min(start_sample, max(0, total_samples - 1)))
                 end_sample = max(start_sample + 1, min(end_sample, total_samples))
-                words.append(
+                chunk_words.append(
                     RawAsrWord(
                         text=text,
                         start_sample=start_sample,
@@ -2365,6 +3358,8 @@ def _run_transcriber(
                         ),
                     )
                 )
+        chunk_results.append((chunk, chunk_words))
+    words = deduplicate_overlap_words(chunk_results)
     return words, detected_language, language_probability
 
 
@@ -3258,6 +4253,7 @@ def _build_parser() -> argparse.ArgumentParser:
     transcript.add_argument("--limit", type=int, default=40)
     transcript.add_argument("--include-words", action="store_true")
     transcript.add_argument("--overlap", type=int, default=None)
+    transcript.add_argument("--compact", action="store_true")
 
     analyze = subparsers.add_parser("analyze")
     analyze.add_argument("video_path")
@@ -3309,6 +4305,9 @@ def _build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--no-auto-drop-hallucinations", action="store_true")
     plan.add_argument("--auto-drop-retakes", action="store_true")
     plan.add_argument("--discard-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--discard-word-id", action="append", type=int, default=[])
+    plan.add_argument("--add-discard-word-id", action="append", type=int, default=[])
+    plan.add_argument("--remove-discard-word-id", action="append", type=int, default=[])
     plan.add_argument("--confirm-keep-clip-id", action="append", type=int, default=[])
     plan.add_argument(
         "--update-mode",
@@ -3425,6 +4424,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.limit,
                 include_words=args.include_words,
                 overlap=args.overlap,
+                compact=args.compact,
             )
         elif args.command == "analyze":
             payload = _analyze_impl(
@@ -3480,6 +4480,9 @@ def main(argv: list[str] | None = None) -> int:
                     for item in _parse_json_items(value, "--discard-ranges")
                 ],
                 discard_clip_ids=args.discard_clip_id,
+                discard_word_ids=args.discard_word_id,
+                add_discard_word_ids=args.add_discard_word_id,
+                remove_discard_word_ids=args.remove_discard_word_id,
                 confirm_keep_clip_ids=args.confirm_keep_clip_id,
                 update_mode=args.update_mode,
                 add_discard_clip_ids=args.add_discard_clip_id,
@@ -4200,6 +5203,7 @@ def build_word_graph(
     rms_db_10ms: np.ndarray,
     hf_rms_db_10ms: np.ndarray,
     *,
+    vad_probs_10ms: np.ndarray | None = None,
     media_samples: int,
     hotwords: str | None = None,
     av_start_offset_sec: float = 0.0,
@@ -4219,6 +5223,7 @@ def build_word_graph(
         prepared,
         rms,
         hf_rms,
+        vad_probs_10ms=vad_probs_10ms,
         noise_floor_db=noise_floor_db,
         hf_noise_floor_db=hf_noise_floor_db,
         media_samples=media_samples,
@@ -5059,6 +6064,29 @@ def _load_work_graph(work: Path) -> WordGraph | None:
         return None
 
 
+_VFR_WARNING_MESSAGE = (
+    "Video com taxa de quadros variavel (VFR) detectado: "
+    "r_frame_rate difere de avg_frame_rate em mais de 1%. "
+    "Os cortes por frame podem ter pequenos desvios de duracao; "
+    "revise o preview ou converta a midia para CFR."
+)
+
+
+def _vfr_warning_for(is_vfr: bool) -> str | None:
+    return _VFR_WARNING_MESSAGE if is_vfr else None
+
+
+def _work_media_is_vfr(work: Path) -> bool:
+    path = work / "media.json"
+    if not path.is_file():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("is_vfr") is True
+
+
 def _sample_only_clips(
     audio: np.ndarray,
     rms: np.ndarray,
@@ -5293,7 +6321,7 @@ def _analyze_impl(
         )
         _emit_progress(work, "analyze", 3, 3, progress_cb)
         task_progress.update(3, "analyze")
-        return {
+        payload: dict[str, object] = {
             "ok": True,
             "sample_only": True,
             "post_glossary_candidates": post_candidates,
@@ -5312,6 +6340,10 @@ def _analyze_impl(
             "asr_backend": asr_backend,
             **sample,
         }
+        warning = _vfr_warning_for(bool(info.is_vfr))
+        if warning:
+            payload["vfr_warning"] = warning
+        return payload
 
     reused_shared = False
     if not force:
@@ -5376,7 +6408,7 @@ def _analyze_impl(
             model_size=model_size,
             asr_backend=asr_backend,
         )
-        return {
+        payload: dict[str, object] = {
             "ok": True,
             "reused_from_shared_cache": bool(
                 reused_shared or _is_shared_work
@@ -5429,6 +6461,10 @@ def _analyze_impl(
                 analysis_payload.get("output_lufs", 0.0) or 0.0
             ),
         }
+        warning = _vfr_warning_for(_work_media_is_vfr(work))
+        if warning:
+            payload["vfr_warning"] = warning
+        return payload
 
     assets = ensure_analysis_assets(video, work, force=force)
     _emit_progress(work, "analyze", 1, 3, progress_cb)
@@ -5481,6 +6517,7 @@ def _analyze_impl(
         transcription.non_speech_spans,
         rms,
         hf_rms,
+        vad_probs_10ms=getattr(transcription, "vad_probs_10ms", None),
         media_samples=max(1, int(info.duration_samples)),
         hotwords=hotwords_used,
         av_start_offset_sec=_av_start_offset_sec(info),
@@ -5636,7 +6673,7 @@ def _analyze_impl(
         model_size=model_size,
         asr_backend=asr_backend,
     )
-    return {
+    payload: dict[str, object] = {
         "ok": True,
         "reused_from_shared_cache": False,
         "cached": False,
@@ -5681,6 +6718,10 @@ def _analyze_impl(
         "output_lufs": assets.output_lufs,
         "aligner_error": None,
     }
+    warning = _vfr_warning_for(bool(info.is_vfr))
+    if warning:
+        payload["vfr_warning"] = warning
+    return payload
 
 def _reuse_or_status_impl(
     video_path: str,
@@ -5754,17 +6795,53 @@ def _reuse_or_status_impl(
     return payload
 
 
-def _compact_clip_words(clip: dict[str, object]) -> list[dict[str, object]]:
+def _word_id_lookup_for_work(work: Path) -> dict[tuple[int, int], int]:
+    graph = _load_work_graph(work)
+    if graph is None:
+        return {}
+    return {
+        (node.clip_id, node.index_in_clip): node.word_id
+        for node in graph.words
+    }
+
+
+def _compact_clip_words(
+    clip: dict[str, object],
+    word_id_lookup: dict[tuple[int, int], int] | None = None,
+) -> list[dict[str, object]]:
     words = clip.get("words", [])
     if not isinstance(words, list):
         return []
+    clip_id_raw = clip.get("clip_id")
+    clip_id = (
+        int(clip_id_raw)
+        if isinstance(clip_id_raw, int) and not isinstance(clip_id_raw, bool)
+        else None
+    )
     compact: list[dict[str, object]] = []
     for index, word in enumerate(words):
         if not isinstance(word, dict):
             continue
+        raw_index = word.get("index", index)
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+            word_index = index
+        else:
+            word_index = raw_index
+        raw_word_id = word.get("word_id")
+        if isinstance(raw_word_id, int) and not isinstance(raw_word_id, bool):
+            word_id = raw_word_id
+        elif (
+            word_id_lookup is not None
+            and clip_id is not None
+            and (clip_id, word_index) in word_id_lookup
+        ):
+            word_id = word_id_lookup[(clip_id, word_index)]
+        else:
+            word_id = word_index
         compact.append(
             {
-                "index": word.get("index", index),
+                "word_id": word_id,
+                "index": raw_index,
                 "word": word.get("text", ""),
                 "start_sec": int(word.get("start_sample", 0)) / SAMPLE_RATE,
                 "end_sec": int(word.get("end_sample", 0)) / SAMPLE_RATE,
@@ -5777,6 +6854,28 @@ _NUMBERED_WORD_FLAGS = frozenset(
     {"INTERNAL_RESTART", "INTERNAL_STUTTER", "RETAKE_CANDIDATE"}
 )
 _NUMBERED_WORDS_MAX = 80
+_COMPACT_TRANSCRIPT_MAX_CLIPS = 2000
+
+
+def _compact_transcript_clip(clip: dict[str, object]) -> dict[str, object]:
+    flags = clip.get("flags", [])
+    if not isinstance(flags, list):
+        flags = []
+    start_sample = int(clip.get("start_sample", 0))
+    end_sample = int(clip.get("end_sample", start_sample))
+    item: dict[str, object] = {
+        "id": clip.get("clip_id"),
+        "t0": round(start_sample / SAMPLE_RATE, 3),
+        "t1": round(end_sample / SAMPLE_RATE, 3),
+        "text": str(clip.get("text", "") or ""),
+        "flags": flags,
+        "rg": clip.get("retake_group"),
+    }
+    if flags:
+        numbered = _numbered_words(clip)
+        if numbered:
+            item["numbered_words"] = numbered
+    return item
 
 
 def _numbered_words(clip: dict[str, object]) -> str:
@@ -5806,6 +6905,7 @@ def _transcript_impl(
     include_words: bool = False,
     overlap: int | None = None,
     only_flagged: bool = False,
+    compact: bool = False,
 ) -> dict[str, object]:
     if offset < 0:
         raise ValueError("offset must be >= 0")
@@ -5818,6 +6918,9 @@ def _transcript_impl(
     work = Path(work_dir).resolve()
     transcript = _load_transcript(work)
     clips_payload = transcript.get("clips")
+    word_id_lookup = (
+        _word_id_lookup_for_work(work) if include_words else None
+    )
     if isinstance(clips_payload, list):
         total = len(clips_payload)
         if only_flagged:
@@ -5830,6 +6933,67 @@ def _transcript_impl(
             ]
         else:
             source_clips = list(clips_payload)
+        if compact:
+            selected = source_clips[:_COMPACT_TRANSCRIPT_MAX_CLIPS]
+            compact_all: list[dict[str, object]] = []
+            filler_count = 0
+            for clip in selected:
+                if not isinstance(clip, dict):
+                    continue
+                flags = clip.get("flags", [])
+                if isinstance(flags, list) and "FILLER" in flags:
+                    filler_count += 1
+                compact_all.append(_compact_transcript_clip(clip))
+            all_ids = _clip_ids_from_transcript(transcript)
+            if only_flagged:
+                _state = _read_state(work)
+                _sha = _transcript_sha256(work)
+                if (
+                    _state is None
+                    or _state.get("analysis_sha256") != _sha
+                    or _state.get("total_clips") != len(all_ids)
+                ):
+                    _read_ids: set[int] = set()
+                else:
+                    _read_ids = _state_read_ids(_state) & all_ids
+                read_progress = {
+                    "read": len(_read_ids),
+                    "total": len(all_ids),
+                    "complete": _read_ids == all_ids and bool(all_ids),
+                }
+            else:
+                read_progress = _record_read_state(
+                    work,
+                    transcript,
+                    sorted(all_ids),
+                    None,
+                )
+            next_step = None
+            if filler_count:
+                next_step = (
+                    f"Encontrados {filler_count} clipes [FILLER]. Por padrao "
+                    "MANTENHA-OS; pergunte antes de descartar."
+                )
+            payload: dict[str, object] = {
+                "ok": True,
+                "compact": True,
+                "time_unit": "seconds",
+                "sample_rate": SAMPLE_RATE,
+                "clips": compact_all,
+                "total": len(clips_payload),
+                "offset": 0,
+                "limit": _COMPACT_TRANSCRIPT_MAX_CLIPS,
+                "next_offset": None,
+                "filler_count": filler_count,
+                "read_progress": read_progress,
+                "next_step": next_step,
+                "editorial_counts": transcript.get("editorial_counts", {}),
+                "hotwords_used": transcript.get("hotwords_used"),
+            }
+            if only_flagged:
+                payload["filtered_only_flagged"] = True
+                payload["total_flagged"] = len(source_clips)
+            return payload
         page = source_clips[offset : offset + limit]
         next_offset = (
             max(offset + 1, offset + limit - overlap)
@@ -5865,7 +7029,7 @@ def _transcript_impl(
                 "word_count": len(words),
             }
             if include_words:
-                compact_clip["words"] = _compact_clip_words(clip)
+                compact_clip["words"] = _compact_clip_words(clip, word_id_lookup)
             elif words and (
                 only_flagged
                 or any(
@@ -6074,6 +7238,9 @@ def _plan_impl_core(
     dry_run: bool,
     discard_ranges: list[dict[str, object]] | None = None,
     discard_clip_ids: list[int] | None = None,
+    discard_word_ids: list[int] | None = None,
+    add_discard_word_ids: list[int] | None = None,
+    remove_discard_word_ids: list[int] | None = None,
     confirm_keep_clip_ids: list[int] | None = None,
     update_mode: Literal["replace", "merge"] = "replace",
     add_discard_clip_ids: list[int] | None = None,
@@ -6119,14 +7286,15 @@ def _plan_impl_core(
     if update_mode == "merge" and any(
         [
             discard_clip_ids,
+            discard_word_ids,
             trim_clips,
             confirm_drop_clip_ids,
         ]
     ):
         raise ValueError(
             "merge_mode_requires_add_params: use add_trim_clips/"
-            "add_discard_clip_ids/add_confirm_* with "
-            "update_mode='merge' or switch to update_mode='replace'."
+            "add_discard_clip_ids/add_discard_word_ids/add_confirm_* "
+            "with update_mode='merge' or switch to update_mode='replace'."
         )
     work = Path(work_dir).resolve()
     _previous_trim_ids: set[int] = set()
@@ -6196,10 +7364,13 @@ def _plan_impl_core(
         auto_drop_hallucinations=auto_drop_hallucinations,
         auto_drop_retakes=auto_drop_retakes,
         discard_clip_ids=discard_clip_ids,
+        discard_word_ids=discard_word_ids,
         confirm_keep_clip_ids=confirm_keep_clip_ids,
         update_mode=update_mode,
         add_discard_clip_ids=add_discard_clip_ids or [],
         remove_discard_clip_ids=remove_discard_clip_ids or [],
+        add_discard_word_ids=add_discard_word_ids or [],
+        remove_discard_word_ids=remove_discard_word_ids or [],
         add_confirm_keep_clip_ids=add_confirm_keep_clip_ids or [],
         confirm_drop_clip_ids=confirm_drop_clip_ids,
         add_confirm_drop_clip_ids=add_confirm_drop_clip_ids or [],
@@ -6367,6 +7538,7 @@ def _plan_impl_core(
             item.model_dump(mode="json") for item in plan.residual_repetitions
         ],
         "dropped_clip_ids": plan.dropped_clip_ids,
+        "dropped_word_ids": plan.dropped_word_ids,
         "aligned_clip_ids": plan.aligned_clip_ids,
         "aligner_error": plan.aligner_error,
         "confirmed_keep_clip_ids": plan.confirmed_keep_clip_ids,
@@ -6429,6 +7601,9 @@ def _plan_impl_core(
         ] = replace_dropped_previous_trims_fix_hint
         if not auto_apply_replaced_fix_hint:
             payload["fix_hint"] = replace_dropped_previous_trims_fix_hint
+    warning = _vfr_warning_for(bool(plan.media.is_vfr))
+    if warning:
+        payload["vfr_warning"] = warning
     return payload
 
 
@@ -6856,13 +8031,21 @@ def _locate_phrase_impl(
     )
 
     sentences: list[_Sentence] = []
-    offsets: list[tuple[AtomicClip, int]] = []
+    offsets: list[tuple[AtomicClip, int, list[int]]] = []
+    word_id_lookup = _word_id_lookup_for_work(work)
     global_index = 0
     for clip in sorted(
         (c for c in clips if c.kind == "speech"),
         key=lambda item: item.start_sample,
     ):
-        offsets.append((clip, global_index))
+        clip_word_ids: list[int] = []
+        for position, word in enumerate(clip.words):
+            word_index = word.index if isinstance(word.index, int) else position
+            word_id = word_id_lookup.get((clip.clip_id, word_index))
+            if word_id is None:
+                word_id = global_index + len(clip_word_ids)
+            clip_word_ids.append(word_id)
+        offsets.append((clip, global_index, clip_word_ids))
         words = [
             _Word(
                 word=word.text,
@@ -6919,23 +8102,54 @@ def _locate_phrase_impl(
     for match in matches:
         clip = None
         base = 0
-        for candidate, candidate_base in offsets:
+        clip_word_ids: list[int] = []
+        for candidate, candidate_base, candidate_word_ids in offsets:
             end_index = candidate_base + len(candidate.words)
             if candidate_base <= match.word_start_index < end_index:
                 clip = candidate
                 base = candidate_base
+                clip_word_ids = candidate_word_ids
                 break
         if clip is None:
             continue
+        local_start = match.word_start_index - base
+        local_end = match.word_end_index - base
+        matched_word_ids = (
+            clip_word_ids[local_start : local_end + 1]
+            if 0 <= local_start <= local_end < len(clip_word_ids)
+            else []
+        )
         payload_matches.append(
             {
                 "clip_id": clip.clip_id,
-                "word_start_index": match.word_start_index - base,
-                "word_end_index": match.word_end_index - base,
+                "word_id": (
+                    matched_word_ids[0] if matched_word_ids else None
+                ),
+                "word_ids": matched_word_ids,
+                "word_start_id": (
+                    matched_word_ids[0] if matched_word_ids else None
+                ),
+                "word_end_id": (
+                    matched_word_ids[-1] if matched_word_ids else None
+                ),
+                "word_start_index": local_start,
+                "word_end_index": local_end,
                 "matched_text": match.matched_text,
                 "source_start_sec": match.source_start_sec,
                 "source_end_sec": match.source_end_sec,
                 "sentence_id": match.sentence_id,
+                "words": [
+                    {
+                        "word_id": word_id,
+                        "index": index,
+                        "word": word.text,
+                        "start_sec": word.start_sample / SAMPLE_RATE,
+                        "end_sec": word.end_sample / SAMPLE_RATE,
+                    }
+                    for index, (word, word_id) in enumerate(
+                        zip(clip.words, clip_word_ids, strict=False)
+                    )
+                ],
                 "numbered_words": [
                     f"{index}: {word.text}"
                     for index, word in enumerate(clip.words)
@@ -7827,12 +9041,14 @@ def cut_transcript(
     include_words: bool = False,
     overlap: int = 5,
     only_flagged: bool = False,
+    compact: bool = False,
 ) -> dict[str, object]:
     """Return a compact transcript with 40-clip pages by default.
 
-    With ``only_flagged=True`` only clips with flags are returned
-    (with ``numbered_words``) and the read state is never touched,
-    so ``require_full_read`` in ``cut_plan`` is unaffected.
+    With ``compact=True`` all clips (up to 2000) are returned in a single
+    ultra-compact pass and read_state is marked complete. With
+    ``only_flagged=True`` only clips with flags are returned (with
+    ``numbered_words``) and the read state is never touched.
     """
     effective_overlap = min(overlap, max(0, limit - 1))
     return _transcript_impl(
@@ -7842,6 +9058,7 @@ def cut_transcript(
         include_words,
         effective_overlap,
         only_flagged=only_flagged,
+        compact=compact,
     )
 
 
@@ -7862,6 +9079,9 @@ def cut_plan(
     auto_drop_retakes: bool = False,
     dry_run: bool = False,
     discard_clip_ids: list[int] | None = None,
+    discard_word_ids: list[int] | None = None,
+    add_discard_word_ids: list[int] | None = None,
+    remove_discard_word_ids: list[int] | None = None,
     confirm_keep_clip_ids: list[int] | None = None,
     update_mode: Literal["replace", "merge"] = "replace",
     add_discard_clip_ids: list[int] | None = None,
@@ -7903,10 +9123,13 @@ def cut_plan(
             dry_run,
             discard_ranges=discard_ranges,
             discard_clip_ids=discard_clip_ids,
+            discard_word_ids=discard_word_ids,
             confirm_keep_clip_ids=confirm_keep_clip_ids,
             update_mode=update_mode,
             add_discard_clip_ids=add_discard_clip_ids,
             remove_discard_clip_ids=remove_discard_clip_ids,
+            add_discard_word_ids=add_discard_word_ids,
+            remove_discard_word_ids=remove_discard_word_ids,
             add_confirm_keep_clip_ids=add_confirm_keep_clip_ids,
             require_full_read=require_full_read,
             trim_clips=trim_clips,
@@ -8027,6 +9250,7 @@ import threading
 import wave
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -8051,20 +9275,33 @@ from vf_core.nvenc import nvenc_args as _core_nvenc_args
 from vf_core.nvenc import probe_nvenc as _core_probe_nvenc
 from vf_core.workspace import write_text_atomic
 
-from .acoustic import BIN_SAMPLES_16K, compute_rms_and_hf_10ms, find_valley_midpoint
+from .acoustic import compute_rms_and_hf_10ms, find_valley_midpoint
 from .models import ANALYSIS_SAMPLE_RATE, MediaInfo
 
 FFMPEG_INSTALL_HINT = (
     "ffmpeg not found. Install it and make sure it is on PATH "
     "(Windows: winget install Gyan.FFmpeg; Linux: apt install ffmpeg)."
 )
-NORM_VERSION = "v6_mem_linear_16lufs"
-ACTIVE_LEVEL_THRESHOLD_DB = -45.0
-TARGET_ACTIVE_DBFS = -18.0
+NORM_VERSION = "v6_mem_kweighted_16lufs"
+TARGET_LUFS = -16.0
 MIN_LINEAR_GAIN_DB = -12.0
 MAX_LINEAR_GAIN_DB = 20.0
 SOFT_CLIP_THRESHOLD = 0.85
-DB_FLOOR = -80.0
+SOFT_CLIP_HEADROOM = 1.0 - SOFT_CLIP_THRESHOLD
+SILENCE_LUFS = -70.0
+SILENCE_GAIN_THRESHOLD_LUFS = -69.5
+K_WEIGHTING_FFT_SIZE = 16384
+K_WEIGHTING_WINDOW_SAMPLES = 6400
+K_WEIGHTING_HOP_SAMPLES = 1600
+K_WEIGHTING_ABSOLUTE_GATE_LUFS = -70.0
+K_WEIGHTING_RELATIVE_GATE_LU = -10.0
+K_WEIGHTING_OFFSET_DB = -0.691
+K_WEIGHTING_SHELF_F0_HZ = 1681.974450955533
+K_WEIGHTING_SHELF_GAIN_DB = 3.999843853973347
+K_WEIGHTING_SHELF_Q = 0.7071752369554196
+K_WEIGHTING_SHELF_VB_EXPONENT = 0.4996667741545416
+K_WEIGHTING_HP_F0_HZ = 38.13547087602444
+K_WEIGHTING_HP_Q = 0.5003270373238773
 
 
 class MediaError(RuntimeError):
@@ -8103,11 +9340,11 @@ class AnalysisAssets:
     rms_path: Path
     analysis_json: Path
     cached: bool
+    hf_rms_path: Path
     input_lufs: float = 0.0
     applied_gain_db: float = 0.0
     output_lufs: float = 0.0
     norm_version: str = NORM_VERSION
-    hf_rms_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -8230,27 +9467,131 @@ def _write_json_atomic(path: Path, payload: object) -> None:
     )
 
 
-def _level_db_from_rms(rms: float) -> float:
-    if not math.isfinite(rms) or rms <= 0.0:
-        return DB_FLOOR
-    return max(DB_FLOOR, 20.0 * math.log10(rms))
+def _k_weighting_frequency_response(
+    size: int,
+    *,
+    sample_rate: int = ANALYSIS_SAMPLE_RATE,
+) -> np.ndarray:
+    """Exact bilinear K-weighting response H(f) = H_shelf(f) * H_hp(f)."""
+    frequencies = np.fft.rfftfreq(size, d=1.0 / sample_rate)
+    z = np.exp(-2j * np.pi * frequencies / sample_rate)
+    z2 = z * z
+
+    k_shelf = math.tan(math.pi * K_WEIGHTING_SHELF_F0_HZ / sample_rate)
+    vh = 10.0 ** (K_WEIGHTING_SHELF_GAIN_DB / 20.0)
+    vb = vh ** K_WEIGHTING_SHELF_VB_EXPONENT
+    q_shelf = K_WEIGHTING_SHELF_Q
+    a0_shelf = 1.0 + k_shelf / q_shelf + k_shelf * k_shelf
+    b0_shelf = (
+        vh + vb * k_shelf / q_shelf + k_shelf * k_shelf
+    ) / a0_shelf
+    b1_shelf = 2.0 * (k_shelf * k_shelf - vh) / a0_shelf
+    b2_shelf = (
+        vh - vb * k_shelf / q_shelf + k_shelf * k_shelf
+    ) / a0_shelf
+    a1_shelf = 2.0 * (k_shelf * k_shelf - 1.0) / a0_shelf
+    a2_shelf = (
+        1.0 - k_shelf / q_shelf + k_shelf * k_shelf
+    ) / a0_shelf
+    shelf = (b0_shelf + b1_shelf * z + b2_shelf * z2) / (
+        1.0 + a1_shelf * z + a2_shelf * z2
+    )
+
+    k_hp = math.tan(math.pi * K_WEIGHTING_HP_F0_HZ / sample_rate)
+    q_hp = K_WEIGHTING_HP_Q
+    a0_hp = 1.0 + k_hp / q_hp + k_hp * k_hp
+    a1_hp = 2.0 * (k_hp * k_hp - 1.0) / a0_hp
+    a2_hp = (1.0 - k_hp / q_hp + k_hp * k_hp) / a0_hp
+    high_pass = (1.0 - 2.0 * z + z2) / (
+        1.0 + a1_hp * z + a2_hp * z2
+    )
+    return shelf * high_pass
 
 
-def _active_level_db(samples: np.ndarray) -> float:
-    """Measure active RMS over 10 ms bins above -45 dBFS, with global fallback."""
-    if samples.size == 0:
-        return DB_FLOOR
-    usable = (samples.size // BIN_SAMPLES_16K) * BIN_SAMPLES_16K
-    if usable >= BIN_SAMPLES_16K:
-        frames = samples[:usable].reshape(-1, BIN_SAMPLES_16K)
-        frame_mean_square = np.mean(frames * frames, axis=1)
-        frame_db = 10.0 * np.log10(np.maximum(frame_mean_square, 1e-16))
-        active = frame_db > ACTIVE_LEVEL_THRESHOLD_DB
-        if bool(np.any(active)):
-            active_mean_square = float(np.mean(frame_mean_square[active]))
-            return _level_db_from_rms(math.sqrt(max(active_mean_square, 0.0)))
-    global_mean_square = float(np.mean(samples * samples))
-    return _level_db_from_rms(math.sqrt(max(global_mean_square, 0.0)))
+def _apply_k_weighting_fft(
+    audio: np.ndarray,
+    *,
+    sample_rate: int = ANALYSIS_SAMPLE_RATE,
+) -> np.ndarray:
+    """Apply K-weighting by overlap-save FFT blocks of 16384 samples."""
+    data = np.asarray(audio, dtype=np.float64)
+    if data.ndim != 1:
+        raise ValueError("audio_16k must be a 1-D array")
+    size = data.size
+    if size == 0:
+        return np.empty(0, dtype=np.float64)
+    block_size = K_WEIGHTING_FFT_SIZE
+    response = _k_weighting_frequency_response(block_size, sample_rate=sample_rate)
+    overlap = block_size // 2
+    hop = block_size - overlap
+    filtered = np.empty(size, dtype=np.float64)
+    position = 0
+    while position < size:
+        block = np.zeros(block_size, dtype=np.float64)
+        source_start = position - overlap
+        copy_start = max(0, source_start)
+        copy_end = min(size, position + hop)
+        if copy_end > copy_start:
+            block[
+                copy_start - source_start : copy_end - source_start
+            ] = data[copy_start:copy_end]
+        spectrum = np.fft.rfft(block) * response
+        convolved = np.fft.irfft(spectrum, n=block_size)
+        valid = min(hop, size - position)
+        filtered[position : position + valid] = convolved[
+            overlap : overlap + valid
+        ]
+        position += hop
+    return filtered
+
+
+def measure_k_weighted_lufs_16k(audio_16k: np.ndarray) -> float:
+    """Measure ITU-R BS.1770-4 integrated K-weighted loudness in LUFS."""
+    audio = np.asarray(audio_16k, dtype=np.float64)
+    if audio.ndim != 1:
+        raise ValueError("audio_16k must be a 1-D array")
+    if audio.size == 0:
+        return SILENCE_LUFS
+    if not bool(np.all(np.isfinite(audio))):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    if float(np.max(np.abs(audio))) <= 1e-12:
+        return SILENCE_LUFS
+    weighted = _apply_k_weighting_fft(audio)
+    if audio.size < K_WEIGHTING_WINDOW_SAMPLES:
+        mean_square = float(np.mean(weighted * weighted))
+        if not math.isfinite(mean_square) or mean_square <= 0.0:
+            return SILENCE_LUFS
+        loudness = K_WEIGHTING_OFFSET_DB + 10.0 * math.log10(mean_square)
+        return max(SILENCE_LUFS, float(loudness))
+
+    energy = np.concatenate(([0.0], np.cumsum(weighted * weighted)))
+    starts = np.arange(
+        0,
+        audio.size - K_WEIGHTING_WINDOW_SAMPLES + 1,
+        K_WEIGHTING_HOP_SAMPLES,
+    )
+    block_power = (
+        energy[starts + K_WEIGHTING_WINDOW_SAMPLES] - energy[starts]
+    ) / float(K_WEIGHTING_WINDOW_SAMPLES)
+    positive = np.maximum(block_power, 1e-20)
+    block_loudness = K_WEIGHTING_OFFSET_DB + 10.0 * np.log10(positive)
+    absolute_mask = block_loudness > K_WEIGHTING_ABSOLUTE_GATE_LUFS
+    if not bool(np.any(absolute_mask)):
+        return SILENCE_LUFS
+    absolute_mean = float(np.mean(block_power[absolute_mask]))
+    relative_threshold = (
+        K_WEIGHTING_OFFSET_DB
+        + 10.0 * math.log10(max(absolute_mean, 1e-20))
+        + K_WEIGHTING_RELATIVE_GATE_LU
+    )
+    relative_mask = absolute_mask & (block_loudness > relative_threshold)
+    if not bool(np.any(relative_mask)):
+        return SILENCE_LUFS
+    gated_mean = float(np.mean(block_power[relative_mask]))
+    integrated = K_WEIGHTING_OFFSET_DB + 10.0 * math.log10(
+        max(gated_mean, 1e-20)
+    )
+    return max(SILENCE_LUFS, float(integrated))
 
 
 def _soft_clip(samples: np.ndarray) -> np.ndarray:
@@ -8258,9 +9599,10 @@ def _soft_clip(samples: np.ndarray) -> np.ndarray:
     magnitude = np.abs(output)
     mask = magnitude > SOFT_CLIP_THRESHOLD
     if bool(np.any(mask)):
-        headroom = 1.0 - SOFT_CLIP_THRESHOLD
         excess = magnitude[mask] - SOFT_CLIP_THRESHOLD
-        compressed = SOFT_CLIP_THRESHOLD + headroom * np.tanh(excess / headroom)
+        compressed = SOFT_CLIP_THRESHOLD + SOFT_CLIP_HEADROOM * np.tanh(
+            excess / SOFT_CLIP_HEADROOM
+        )
         output[mask] = np.sign(samples[mask]) * compressed
     return output
 
@@ -8268,37 +9610,45 @@ def _soft_clip(samples: np.ndarray) -> np.ndarray:
 def normalize_audio_linear_mem(
     audio_16k: np.ndarray,
     *,
-    target_dbfs: float = TARGET_ACTIVE_DBFS,
+    target_lufs: float = TARGET_LUFS,
 ) -> tuple[np.ndarray, float, float, float]:
-    """Apply a constant linear gain and soft-clip in memory (no FFmpeg)."""
+    """Apply constant K-weighted linear gain and a tanh soft limiter in memory."""
     audio = np.asarray(audio_16k, dtype=np.float64)
     if audio.ndim != 1:
         raise ValueError("audio_16k must be a 1-D array")
     if audio.size == 0:
-        return np.empty(0, dtype=np.float32), DB_FLOOR, 0.0, DB_FLOOR
-
+        return (
+            np.empty(0, dtype=np.float32),
+            SILENCE_LUFS,
+            0.0,
+            SILENCE_LUFS,
+        )
+    if not bool(np.all(np.isfinite(audio))):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.max(np.abs(audio)))
-    if not math.isfinite(peak) or peak <= 1e-12:
+    if peak <= 1e-12:
         return (
             np.zeros(audio.shape, dtype=np.float32),
-            DB_FLOOR,
+            SILENCE_LUFS,
             0.0,
-            DB_FLOOR,
+            SILENCE_LUFS,
         )
-
-    input_db = _active_level_db(audio)
-    gain_db = max(
-        MIN_LINEAR_GAIN_DB,
-        min(MAX_LINEAR_GAIN_DB, float(target_dbfs) - input_db),
-    )
+    input_lufs = measure_k_weighted_lufs_16k(audio)
+    if input_lufs <= SILENCE_GAIN_THRESHOLD_LUFS:
+        gain_db = 0.0
+    else:
+        gain_db = max(
+            MIN_LINEAR_GAIN_DB,
+            min(MAX_LINEAR_GAIN_DB, float(target_lufs) - input_lufs),
+        )
     boosted = audio * (10.0 ** (gain_db / 20.0))
     output = _soft_clip(boosted)
-    output_db = _active_level_db(output)
+    output_lufs = measure_k_weighted_lufs_16k(output)
     return (
         np.ascontiguousarray(output, dtype=np.float32),
-        float(input_db),
+        float(input_lufs),
         float(gain_db),
-        float(output_db),
+        float(output_lufs),
     )
 
 
@@ -8558,6 +9908,34 @@ def _as_int(value: object, default: int = 0) -> int:
         return default
 
 
+def _frame_rate_text(value: object) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _parse_frame_rate(raw: str) -> float | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        rate = Fraction(text)
+    except (ValueError, ZeroDivisionError):
+        return None
+    if rate <= 0:
+        return None
+    value = float(rate)
+    return value if math.isfinite(value) else None
+
+
+def _detect_vfr(r_frame_rate: str, avg_frame_rate: str) -> bool:
+    nominal = _parse_frame_rate(r_frame_rate)
+    average = _parse_frame_rate(avg_frame_rate)
+    if nominal is None or average is None:
+        return False
+    return abs(nominal - average) / max(nominal, average) > 0.01
+
+
 def _audio_duration_samples(
     audio: dict[str, object] | None,
     sample_rate: int,
@@ -8733,6 +10111,8 @@ def probe_media(path: str | Path) -> MediaInfo:
     if not core_probe.has_video or core_probe.width <= 0 or core_probe.height <= 0:
         raise MediaError(f"no video stream found in {source}")
     video, audio = _probe_stream_extras(source, core_probe)
+    r_frame_rate = _frame_rate_text(video.get("r_frame_rate"))
+    avg_frame_rate = _frame_rate_text(video.get("avg_frame_rate"))
     sample_rate = core_probe.sample_rate or 48000
     audio_samples = _audio_duration_samples(audio, sample_rate)
     return MediaInfo(
@@ -8765,6 +10145,9 @@ def probe_media(path: str | Path) -> MediaInfo:
             if audio is not None
             else 0.0
         ),
+        is_vfr=_detect_vfr(r_frame_rate, avg_frame_rate),
+        r_frame_rate=r_frame_rate,
+        avg_frame_rate=avg_frame_rate,
     )
 
 
@@ -9163,7 +10546,28 @@ def normalize_loudness_2pass(
 
 ## File: src/vf_cut/models.py
 ````python
-"""Pydantic models and exact rational helpers for vf-cut v6.0."""
+"""Pydantic models and exact rational helpers for vf-cut v6.0.
+
+Contract audit (Fase 1, vf-core + sibling MCPs):
+- ``vf_core.contracts.JobState.cut_aligned_words_path`` stores the path to the
+  aligned words file. Sibling consumers (vf-shorts ``_propagate_aligned_words``
+  and vf-captions) expect ``aligned_words.json`` to be a JSON object with a
+  ``version`` string and an ``entries`` mapping
+  ``clip_key -> [{"text": str, "start_sample": int, "end_sample": int, ...}]``
+  using 48 kHz source-clock samples (extra keys are preserved). Consumers
+  filter ``start_sample/48000`` / ``end_sample/48000`` against their window.
+- ``EditedTranscript`` (vf_core.contracts): ``schema_version=1``, ``origin``,
+  ``language``, ``source_video``, ``edited_video``, ``fps_num``, ``fps_den``,
+  ``width``, ``height``, ``edited_duration_sec`` and ``sentences`` with
+  ``EditedSentence``/``EditedWord`` using edited/source start/end seconds.
+- ``edited_audio_envelope.json`` is ``vf_core.contracts.AudioEnvelope``:
+  ``schema_version=1``, ``sample_rate=16000``, ``hop_ms=10``,
+  ``noise_floor_db``, ``rms_db_10ms: list[float]``.
+- ``base_timeline.json`` is ``vf_core.envelope.BaseTimeline``:
+  ``schema_version=1``, ``source_video``, ``edited_duration_sec``,
+  ``profile: KdenliveProfile``, ``assets: list[KdenliveAsset]``,
+  ``tracks: list[KdenliveTrackSpec]``.
+"""
 
 from __future__ import annotations
 
@@ -9467,6 +10871,9 @@ class MediaInfo(BaseModel):
     video_start_time_sec: float = 0.0
     audio_start_time_sec: float = 0.0
     applied_gain_db: float = 0.0
+    is_vfr: bool = False
+    r_frame_rate: str = ""
+    avg_frame_rate: str = ""
 
     @property
     def fps(self) -> Fraction:
@@ -9748,6 +11155,10 @@ class CutSegment(BaseModel):
     first_word_start_sample: int = Field(ge=0)
     last_word_end_sample: int = Field(ge=0)
     applied_join_in: CutMode = "hard"
+    audio_trim_in_ms: float = Field(default=0.0, ge=0.0)
+    audio_trim_out_ms: float = Field(default=0.0, ge=0.0)
+    force_fade_in: bool = False
+    force_fade_out: bool = False
 
     @model_validator(mode="after")
     def _check_bounds(self) -> CutSegment:
@@ -9831,6 +11242,7 @@ class CutPlan(BaseModel):
     verify_cached: bool = False
     aligner_error: str | None = None
     dropped_clip_ids: list[int] = Field(default_factory=list)
+    dropped_word_ids: list[int] = Field(default_factory=list)
     confirmed_keep_clip_ids: list[int] = Field(default_factory=list)
     confirm_verify_clip_ids: list[int] = Field(default_factory=list)
     review_flags: list[ReviewFlag] = Field(default_factory=list)
@@ -9843,6 +11255,17 @@ class CutPlan(BaseModel):
     offset_status: str = ""
     risky_cuts: list[RiskyCut] = Field(default_factory=list)
     verify_summary: VerifySummary | None = None
+
+    @property
+    def profile(self) -> AggressivenessProfile:
+        """Legacy read-only profile alias derived from the v6 spacing config."""
+        return AggressivenessProfile(
+            min_silence_ms=self.spacing.min_cut_silence_ms,
+            max_pause_ms=self.spacing.word_gap_ms,
+            pad_before_ms=max(30, self.spacing.edge_guard_ms),
+            pad_after_ms=max(50, self.spacing.edge_guard_ms),
+            crossfade_ms=self.spacing.crossfade_ms,
+        )
 
     @model_validator(mode="after")
     def _check_plan(self) -> CutPlan:
@@ -9969,11 +11392,19 @@ def _clamp_fades(
     fade_out_frames: int,
     duration_frames: int,
 ) -> tuple[int, int]:
-    fade_in = max(0, min(fade_in_frames, duration_frames))
-    fade_out = max(0, min(fade_out_frames, duration_frames))
-    if fade_in + fade_out > duration_frames:
-        fade_out = max(0, duration_frames - fade_in)
-    return fade_in, fade_out
+    fade_in = max(0, int(fade_in_frames))
+    fade_out = max(0, int(fade_out_frames))
+    limit = max(0, int(duration_frames) - 1)
+    total = fade_in + fade_out
+    if total <= limit:
+        return fade_in, fade_out
+    if limit <= 0 or total <= 0:
+        return 0, 0
+    scaled_in = min(fade_in, (fade_in * limit) // total)
+    scaled_out = min(fade_out, limit - scaled_in)
+    if scaled_in + scaled_out > limit:
+        scaled_out = max(0, limit - scaled_in)
+    return scaled_in, scaled_out
 
 
 def _kdenlive_audio_clips(plan: CutPlan) -> list[KdenliveClipItem]:
@@ -9999,13 +11430,13 @@ def _kdenlive_audio_clips(plan: CutPlan) -> list[KdenliveClipItem]:
             timeline_in = max(0, timeline_in)
         previous_end = timeline_in + duration
         fade_in_raw = (
-            _samples_to_frames(segment.fade_in_samples, plan)
-            if segment.fade_in_samples > 0
+            max(1, _samples_to_frames(segment.fade_in_samples, plan))
+            if segment.force_fade_in
             else 0
         )
         fade_out_raw = (
-            _samples_to_frames(segment.fade_out_samples, plan)
-            if segment.fade_out_samples > 0
+            max(1, _samples_to_frames(segment.fade_out_samples, plan))
+            if segment.force_fade_out
             else 0
         )
         fade_in_frames, fade_out_frames = _clamp_fades(
@@ -10244,7 +11675,11 @@ from typing import Any
 import numpy as np
 
 from . import reports, verify
-from .acoustic import BIN_SAMPLES_48K, snap_coarticulation_cut
+from .acoustic import (
+    BIN_SAMPLES_48K,
+    estimate_noise_floor_db,
+    snap_coarticulation_cut,
+)
 from .graph import (
     STOPWORDS,
     STUTTER_STOPLIST,
@@ -10296,19 +11731,48 @@ class PlannerError(RuntimeError):
 
 
 @dataclass
+class _NonSpeechUnit:
+    clip_id: int
+    start_sample: int
+    end_sample: int
+    peak_db: float = -20.0
+    dropped: bool = False
+    drop_reason: str | None = None
+
+    @property
+    def acoustic_start_sample(self) -> int:
+        return self.start_sample
+
+    @property
+    def acoustic_end_sample(self) -> int:
+        return self.end_sample
+
+    @property
+    def is_sentence_end(self) -> bool:
+        return False
+
+    @property
+    def is_non_speech(self) -> bool:
+        return True
+
+
+@dataclass
 class _Span:
-    word_indices: list[int]
+    unit_indices: list[int]
     start_sample: int
     end_sample: int
     first_word_start_sample: int
     last_word_end_sample: int
     fade_in_samples: int = 0
     fade_out_samples: int = 0
+    forced_cut_in: bool = False
+    forced_cut_out: bool = False
 
 
 @dataclass
 class _PlannerState:
     manual_drop_ids: set[int] = field(default_factory=set)
+    manual_drop_word_ids: set[int] = field(default_factory=set)
     keep_clip_ids: set[int] = field(default_factory=set)
     confirm_drop_clip_ids: set[int] = field(default_factory=set)
     confirm_verify_clip_ids: set[int] = field(default_factory=set)
@@ -10323,6 +11787,16 @@ def _ms_to_samples(ms: int) -> int:
 
 def _clamp_sample(value: int, upper: int) -> int:
     return max(0, min(int(value), max(0, upper)))
+
+
+def _is_non_speech_unit(unit: object) -> bool:
+    return isinstance(unit, _NonSpeechUnit)
+
+
+def _unit_is_sentence_end(unit: object) -> bool:
+    if _is_non_speech_unit(unit):
+        return False
+    return bool(getattr(unit, "is_sentence_end", False))
 
 
 def _row_tokens(text: str) -> list[str]:
@@ -10464,9 +11938,12 @@ def _prepare_state(
     work: Path,
     update_mode: str,
     discard_clip_ids: Sequence[int] | None,
+    discard_word_ids: Sequence[int] | None = None,
     confirm_keep_clip_ids: Sequence[int] | None,
     add_discard_clip_ids: Sequence[int],
     remove_discard_clip_ids: Sequence[int],
+    add_discard_word_ids: Sequence[int] = (),
+    remove_discard_word_ids: Sequence[int] = (),
     add_confirm_keep_clip_ids: Sequence[int],
     confirm_drop_clip_ids: Sequence[int] | None,
     add_confirm_drop_clip_ids: Sequence[int],
@@ -10483,6 +11960,7 @@ def _prepare_state(
     state = _PlannerState()
     if previous is not None:
         state.manual_drop_ids.update(previous.dropped_clip_ids)
+        state.manual_drop_word_ids.update(previous.dropped_word_ids)
         state.keep_clip_ids.update(previous.confirmed_keep_clip_ids)
         state.confirm_drop_clip_ids.update(previous.confirm_drop_clip_ids)
         state.confirm_verify_clip_ids.update(previous.confirm_verify_clip_ids)
@@ -10498,6 +11976,9 @@ def _prepare_state(
         ]
     else:
         state.manual_drop_ids.update(int(item) for item in (discard_clip_ids or ()))
+        state.manual_drop_word_ids.update(
+            int(item) for item in (discard_word_ids or ())
+        )
         state.keep_clip_ids.update(int(item) for item in (confirm_keep_clip_ids or ()))
         state.confirm_drop_clip_ids.update(
             int(item) for item in (confirm_drop_clip_ids or ())
@@ -10510,12 +11991,19 @@ def _prepare_state(
 
     if update_mode == "merge":
         state.manual_drop_ids.update(int(item) for item in (discard_clip_ids or ()))
+        state.manual_drop_word_ids.update(
+            int(item) for item in (discard_word_ids or ())
+        )
         if trim_clips:
             state.trims = _upsert_trims(state.trims, trim_clips)
         if discard_ranges:
             state.discard_ranges.extend(discard_ranges)
     state.manual_drop_ids.update(int(item) for item in add_discard_clip_ids)
     state.manual_drop_ids.difference_update(int(item) for item in remove_discard_clip_ids)
+    state.manual_drop_word_ids.update(int(item) for item in add_discard_word_ids)
+    state.manual_drop_word_ids.difference_update(
+        int(item) for item in remove_discard_word_ids
+    )
     state.keep_clip_ids.update(int(item) for item in add_confirm_keep_clip_ids)
     state.confirm_drop_clip_ids.update(int(item) for item in add_confirm_drop_clip_ids)
     state.confirm_verify_clip_ids.update(
@@ -10726,30 +12214,33 @@ def _auto_drop_retakes(
 
 def _mark_span_edges(
     *,
-    first_word: WordNode,
-    last_word: WordNode,
-    dropped_before: Sequence[WordNode],
-    dropped_after: Sequence[WordNode],
+    first_unit: Any,
+    last_unit: Any,
+    dropped_before: Sequence[Any],
+    dropped_after: Sequence[Any],
     edge_guard: int,
     crossfade_ms: int,
     rms: np.ndarray,
     media_samples: int,
-) -> tuple[int, int, int, int]:
+) -> tuple[int, int, int, int, bool, bool]:
     crossfade = _ms_to_samples(crossfade_ms)
-    left_ext = min(edge_guard, max(0, first_word.acoustic_start_sample))
+    left_ext = min(edge_guard, max(0, first_unit.acoustic_start_sample))
     fade_in = 0
+    forced_in = False
     if dropped_before:
         previous_dropped = max(
             dropped_before,
             key=lambda item: item.acoustic_end_sample,
         )
-        room = max(0, first_word.acoustic_start_sample - previous_dropped.acoustic_end_sample)
-        left_ext = min(edge_guard, room)
-        gap = first_word.acoustic_start_sample - previous_dropped.acoustic_end_sample
+        gap = (
+            first_unit.acoustic_start_sample
+            - previous_dropped.acoustic_end_sample
+        )
+        left_ext = min(edge_guard, max(0, gap))
         if gap < FRAME_THIRTY_MS_SAMPLES:
             min_sample = max(0, previous_dropped.acoustic_end_sample)
-            max_sample = first_word.acoustic_start_sample
-            target = first_word.acoustic_start_sample - left_ext
+            max_sample = first_unit.acoustic_start_sample
+            target = first_unit.acoustic_start_sample - left_ext
             if max_sample > min_sample:
                 target = max(min_sample, min(target, max_sample))
                 snapped = snap_coarticulation_cut(
@@ -10759,29 +12250,36 @@ def _mark_span_edges(
                     min_sample=min_sample,
                     max_sample=max_sample,
                 )
-                left_ext = max(0, first_word.acoustic_start_sample - snapped)
+                left_ext = max(0, first_unit.acoustic_start_sample - snapped)
             fade_in = max(crossfade, _ms_to_samples(COARTICULATION_FADE_MIN_MS))
+            forced_in = True
         else:
             fade_in = 0
     start_sample = _clamp_sample(
-        first_word.acoustic_start_sample - left_ext,
+        first_unit.acoustic_start_sample - left_ext,
         media_samples,
     )
 
-    right_ext = min(edge_guard, max(0, media_samples - last_word.acoustic_end_sample))
+    right_ext = min(
+        edge_guard,
+        max(0, media_samples - last_unit.acoustic_end_sample),
+    )
     fade_out = 0
+    forced_out = False
     if dropped_after:
         following_dropped = min(
             dropped_after,
             key=lambda item: item.acoustic_start_sample,
         )
-        room = max(0, following_dropped.acoustic_start_sample - last_word.acoustic_end_sample)
-        right_ext = min(edge_guard, room)
-        gap = following_dropped.acoustic_start_sample - last_word.acoustic_end_sample
+        gap = (
+            following_dropped.acoustic_start_sample
+            - last_unit.acoustic_end_sample
+        )
+        right_ext = min(edge_guard, max(0, gap))
         if gap < FRAME_THIRTY_MS_SAMPLES:
-            min_sample = last_word.acoustic_end_sample
+            min_sample = last_unit.acoustic_end_sample
             max_sample = max(min_sample, following_dropped.acoustic_start_sample)
-            target = last_word.acoustic_end_sample + right_ext
+            target = last_unit.acoustic_end_sample + right_ext
             if max_sample > min_sample:
                 target = max(min_sample, min(target, max_sample))
                 snapped = snap_coarticulation_cut(
@@ -10791,29 +12289,33 @@ def _mark_span_edges(
                     min_sample=min_sample,
                     max_sample=max_sample,
                 )
-                right_ext = max(0, snapped - last_word.acoustic_end_sample)
-            fade_out = max(crossfade, _ms_to_samples(COARTICULATION_FADE_MIN_MS))
+                right_ext = max(0, snapped - last_unit.acoustic_end_sample)
+            fade_out = max(
+                crossfade,
+                _ms_to_samples(COARTICULATION_FADE_MIN_MS),
+            )
+            forced_out = True
         else:
             fade_out = 0
     end_sample = _clamp_sample(
-        max(start_sample + 1, last_word.acoustic_end_sample + right_ext),
+        max(start_sample + 1, last_unit.acoustic_end_sample + right_ext),
         media_samples,
     )
-    return start_sample, end_sample, fade_in, fade_out
+    return start_sample, end_sample, fade_in, fade_out, forced_in, forced_out
 
 
 def _build_spans(
-    word_nodes: Sequence[WordNode],
+    units: Sequence[Any],
     *,
     spacing: Any,
     rms: np.ndarray,
     media_samples: int,
 ) -> list[_Span]:
     kept_indices = [
-        index for index, word in enumerate(word_nodes) if not word.dropped
+        index for index, unit in enumerate(units) if not unit.dropped
     ]
     if not kept_indices:
-        raise PlannerError("no kept words after discards")
+        raise PlannerError("no kept units after discards")
     edge_guard = _ms_to_samples(spacing.edge_guard_ms)
     min_cut = _ms_to_samples(spacing.min_cut_silence_ms)
     word_min_cut = _ms_to_samples(spacing.word_gap_ms)
@@ -10821,15 +12323,15 @@ def _build_spans(
     crossfade_ms = int(spacing.crossfade_ms)
 
     first_index = kept_indices[0]
-    first_word = word_nodes[first_index]
+    first_unit = units[first_index]
     leading_dropped = [
-        word_nodes[index]
+        units[index]
         for index in range(0, first_index)
-        if word_nodes[index].dropped
+        if units[index].dropped
     ]
-    span_start, _unused_end, fade_in, _unused_out = _mark_span_edges(
-        first_word=first_word,
-        last_word=first_word,
+    span_start, _unused_end, fade_in, _unused_out, forced_in, _ = _mark_span_edges(
+        first_unit=first_unit,
+        last_unit=first_unit,
         dropped_before=leading_dropped,
         dropped_after=(),
         edge_guard=edge_guard,
@@ -10840,6 +12342,7 @@ def _build_spans(
     current_indices = [first_index]
     current_start = span_start
     current_fade_in = fade_in
+    current_forced_in = forced_in
     spans: list[_Span] = []
 
     for previous_index, current_index in zip(
@@ -10847,35 +12350,49 @@ def _build_spans(
         kept_indices[1:],
         strict=False,
     ):
-        previous_word = word_nodes[previous_index]
-        current_word = word_nodes[current_index]
+        previous_unit = units[previous_index]
+        current_unit = units[current_index]
         between = [
-            word_nodes[index]
+            units[index]
             for index in range(previous_index + 1, current_index)
-            if word_nodes[index].dropped
+            if units[index].dropped
         ]
-        raw_gap = current_word.acoustic_start_sample - previous_word.acoustic_end_sample
+        previous_end = int(previous_unit.acoustic_end_sample)
+        current_start_sample = int(current_unit.acoustic_start_sample)
+        raw_gap = current_start_sample - previous_end
         should_break = bool(between) or raw_gap >= min_cut
         if not should_break:
             current_indices.append(current_index)
             continue
 
         target_gap = (
-            sentence_min_cut if previous_word.is_sentence_end else word_min_cut
+            sentence_min_cut
+            if (
+                _unit_is_sentence_end(previous_unit)
+                or _is_non_speech_unit(previous_unit)
+                or _is_non_speech_unit(current_unit)
+            )
+            else word_min_cut
         )
         half = target_gap // 2
         desired_left = max(edge_guard, half)
         desired_right = max(edge_guard, target_gap - half)
         if between:
-            first_dropped = min(between, key=lambda item: item.acoustic_start_sample)
-            last_dropped = max(between, key=lambda item: item.acoustic_end_sample)
+            first_dropped = min(
+                between,
+                key=lambda item: item.acoustic_start_sample,
+            )
+            last_dropped = max(
+                between,
+                key=lambda item: item.acoustic_end_sample,
+            )
             available_right = max(
                 0,
-                first_dropped.acoustic_start_sample - previous_word.acoustic_end_sample,
+                int(first_dropped.acoustic_start_sample) - previous_end,
             )
             available_left = max(
                 0,
-                current_word.acoustic_start_sample - last_dropped.acoustic_end_sample,
+                current_start_sample - int(last_dropped.acoustic_end_sample),
             )
         else:
             available_right = max(0, raw_gap)
@@ -10886,17 +12403,29 @@ def _build_spans(
             left_ext = min(left_ext, max(0, raw_gap))
             right_ext = max(0, min(right_ext, max(0, raw_gap) - left_ext))
         left_fade = _ms_to_samples(crossfade_ms)
-        right_fade = left_fade
+        right_fade = _ms_to_samples(crossfade_ms)
+        forced_out = False
+        forced_in_next = False
         if between:
-            first_dropped = min(between, key=lambda item: item.acoustic_start_sample)
-            last_dropped = max(between, key=lambda item: item.acoustic_end_sample)
+            first_dropped = min(
+                between,
+                key=lambda item: item.acoustic_start_sample,
+            )
+            last_dropped = max(
+                between,
+                key=lambda item: item.acoustic_end_sample,
+            )
             if (
-                first_dropped.acoustic_start_sample - previous_word.acoustic_end_sample
+                int(first_dropped.acoustic_start_sample)
+                - previous_end
                 < FRAME_THIRTY_MS_SAMPLES
             ):
-                min_sample = previous_word.acoustic_end_sample
-                max_sample = max(min_sample, first_dropped.acoustic_start_sample)
-                target = previous_word.acoustic_end_sample + left_ext
+                min_sample = previous_end
+                max_sample = max(
+                    min_sample,
+                    int(first_dropped.acoustic_start_sample),
+                )
+                target = previous_end + left_ext
                 if max_sample > min_sample:
                     snapped = snap_coarticulation_cut(
                         max(min_sample, min(target, max_sample)),
@@ -10905,18 +12434,20 @@ def _build_spans(
                         min_sample=min_sample,
                         max_sample=max_sample,
                     )
-                    left_ext = max(0, snapped - previous_word.acoustic_end_sample)
+                    left_ext = max(0, snapped - previous_end)
                 left_fade = max(
                     left_fade,
                     _ms_to_samples(COARTICULATION_FADE_MIN_MS),
                 )
+                forced_out = True
             if (
-                current_word.acoustic_start_sample - last_dropped.acoustic_end_sample
+                current_start_sample
+                - int(last_dropped.acoustic_end_sample)
                 < FRAME_THIRTY_MS_SAMPLES
             ):
-                min_sample = max(0, last_dropped.acoustic_end_sample)
-                max_sample = current_word.acoustic_start_sample
-                target = current_word.acoustic_start_sample - right_ext
+                min_sample = max(0, int(last_dropped.acoustic_end_sample))
+                max_sample = current_start_sample
+                target = current_start_sample - right_ext
                 if max_sample > min_sample:
                     snapped = snap_coarticulation_cut(
                         max(min_sample, min(target, max_sample)),
@@ -10925,46 +12456,59 @@ def _build_spans(
                         min_sample=min_sample,
                         max_sample=max_sample,
                     )
-                    right_ext = max(0, current_word.acoustic_start_sample - snapped)
+                    right_ext = max(0, current_start_sample - snapped)
                 right_fade = max(
                     right_fade,
                     _ms_to_samples(COARTICULATION_FADE_MIN_MS),
                 )
+                forced_in_next = True
         span_end = _clamp_sample(
             max(
                 current_start + 1,
-                previous_word.acoustic_end_sample + left_ext,
+                previous_end + left_ext,
             ),
             media_samples,
         )
         spans.append(
             _Span(
-                word_indices=list(current_indices),
+                unit_indices=list(current_indices),
                 start_sample=current_start,
                 end_sample=span_end,
-                first_word_start_sample=word_nodes[current_indices[0]].acoustic_start_sample,
-                last_word_end_sample=previous_word.acoustic_end_sample,
+                first_word_start_sample=int(
+                    units[current_indices[0]].acoustic_start_sample
+                ),
+                last_word_end_sample=previous_end,
                 fade_in_samples=current_fade_in,
                 fade_out_samples=left_fade,
+                forced_cut_in=current_forced_in,
+                forced_cut_out=forced_out,
             )
         )
         current_indices = [current_index]
         current_start = _clamp_sample(
-            current_word.acoustic_start_sample - right_ext,
+            current_start_sample - right_ext,
             media_samples,
         )
         current_fade_in = right_fade
+        current_forced_in = forced_in_next
 
     last_index = kept_indices[-1]
-    last_word = word_nodes[last_index]
+    last_unit = units[last_index]
     trailing_dropped = [
-        word_nodes[index]
-        for index in range(last_index + 1, len(word_nodes))
-        if word_nodes[index].dropped
+        units[index]
+        for index in range(last_index + 1, len(units))
+        if units[index].dropped
     ]
-    _unused_start, span_end, _unused_in, fade_out = _mark_span_edges(
-        first_word=last_word,
-        last_word=last_word,
+    (
+        _unused_start,
+        span_end,
+        _unused_in,
+        fade_out,
+        _,
+        forced_out,
+    ) = _mark_span_edges(
+        first_unit=last_unit,
+        last_unit=last_unit,
         dropped_before=(),
         dropped_after=trailing_dropped,
         edge_guard=edge_guard,
@@ -10975,16 +12519,78 @@ def _build_spans(
     span_end = _clamp_sample(max(current_start + 1, span_end), media_samples)
     spans.append(
         _Span(
-            word_indices=list(current_indices),
+            unit_indices=list(current_indices),
             start_sample=current_start,
             end_sample=span_end,
-            first_word_start_sample=word_nodes[current_indices[0]].acoustic_start_sample,
-            last_word_end_sample=last_word.acoustic_end_sample,
+            first_word_start_sample=int(
+                units[current_indices[0]].acoustic_start_sample
+            ),
+            last_word_end_sample=int(last_unit.acoustic_end_sample),
             fade_in_samples=current_fade_in,
             fade_out_samples=fade_out,
+            forced_cut_in=current_forced_in,
+            forced_cut_out=forced_out,
         )
     )
     return spans
+
+
+def _sample_to_frame_floor(sample: int, fps_num: int, fps_den: int) -> int:
+    denominator = SAMPLE_RATE * fps_den
+    return (max(0, int(sample)) * fps_num) // denominator
+
+
+def _sample_to_frame_ceil(sample: int, fps_num: int, fps_den: int) -> int:
+    denominator = SAMPLE_RATE * fps_den
+    numerator = max(0, int(sample)) * fps_num
+    return -(-numerator // denominator)
+
+
+def _rms_at_sample(rms_db_10ms: np.ndarray, sample: int) -> float:
+    if rms_db_10ms.size == 0:
+        return float("-inf")
+    index = max(
+        0,
+        min(int(sample) // BIN_SAMPLES_48K, rms_db_10ms.size - 1),
+    )
+    value = float(rms_db_10ms[index])
+    return value if np.isfinite(value) else float("-inf")
+
+
+def _merge_frame_spans(
+    spans: Sequence[_Span],
+    frames_in: Sequence[int],
+    frames_out: Sequence[int],
+) -> tuple[list[_Span], list[int], list[int]]:
+    merged_spans: list[_Span] = []
+    merged_in: list[int] = []
+    merged_out: list[int] = []
+    for span, frame_in, frame_out in zip(
+        spans,
+        frames_in,
+        frames_out,
+        strict=False,
+    ):
+        if merged_spans and merged_out[-1] >= frame_in:
+            previous = merged_spans[-1]
+            merged_spans[-1] = _Span(
+                unit_indices=[*previous.unit_indices, *span.unit_indices],
+                start_sample=min(previous.start_sample, span.start_sample),
+                end_sample=max(previous.end_sample, span.end_sample),
+                first_word_start_sample=previous.first_word_start_sample,
+                last_word_end_sample=span.last_word_end_sample,
+                fade_in_samples=previous.fade_in_samples,
+                fade_out_samples=span.fade_out_samples,
+                forced_cut_in=previous.forced_cut_in,
+                forced_cut_out=span.forced_cut_out,
+            )
+            merged_in[-1] = min(merged_in[-1], frame_in)
+            merged_out[-1] = max(merged_out[-1], frame_out)
+        else:
+            merged_spans.append(span)
+            merged_in.append(frame_in)
+            merged_out.append(frame_out)
+    return merged_spans, merged_in, merged_out
 
 
 def _quantize_spans(
@@ -11008,19 +12614,42 @@ def _quantize_spans(
         end = _clamp_sample(span.end_sample, media_samples)
         if end <= start:
             end = min(media_samples, start + 1)
-        start_frame = sample_to_frame(start, fps_num, fps_den)
-        end_frame = sample_to_frame(end, fps_num, fps_den)
-        start_frame = max(0, min(start_frame, max(0, total_frames - 1)))
-        end_frame = max(0, min(end_frame, total_frames))
-        if end_frame <= start_frame:
-            end_frame = min(total_frames, start_frame + 1)
+        cand_in = sample_to_frame(start, fps_num, fps_den)
+        if frame_to_sample(cand_in, fps_num, fps_den) > span.first_word_start_sample:
+            start_frame = _sample_to_frame_floor(start, fps_num, fps_den)
+        else:
+            start_frame = cand_in
+        cand_out = sample_to_frame(end, fps_num, fps_den)
+        if frame_to_sample(cand_out, fps_num, fps_den) < span.last_word_end_sample:
+            end_frame = _sample_to_frame_ceil(end, fps_num, fps_den)
+        else:
+            end_frame = cand_out
+        if total_frames > 0:
+            start_frame = max(0, min(start_frame, total_frames - 1))
+            end_frame = max(0, min(end_frame, total_frames))
             if end_frame <= start_frame:
-                start_frame = max(0, end_frame - 1)
+                end_frame = min(total_frames, start_frame + 1)
+                if end_frame <= start_frame:
+                    start_frame = max(0, end_frame - 1)
+        else:
+            start_frame = max(0, start_frame)
+            end_frame = max(start_frame + 1, end_frame)
+        if end_frame <= start_frame:
+            end_frame = start_frame + 1
         frames_in.append(start_frame)
         frames_out.append(end_frame)
 
-    for index in range(1, len(spans)):
-        removed = max(0, spans[index].start_sample - spans[index - 1].end_sample)
+    quantized_spans, frames_in, frames_out = _merge_frame_spans(
+        spans,
+        frames_in,
+        frames_out,
+    )
+    for index in range(1, len(quantized_spans)):
+        removed = max(
+            0,
+            quantized_spans[index].start_sample
+            - quantized_spans[index - 1].end_sample,
+        )
         skip_frames = sample_to_frame(removed, fps_num, fps_den)
         current_skip = frames_in[index] - frames_out[index - 1]
         delta = skip_frames - current_skip
@@ -11030,36 +12659,84 @@ def _quantize_spans(
         b_adj = delta // 2
         frames_in[index] += a_adj
         frames_out[index - 1] -= b_adj
-        frames_in[index] = max(0, min(frames_in[index], max(0, total_frames - 1)))
-        frames_out[index - 1] = max(0, min(frames_out[index - 1], total_frames))
-    for index in range(len(spans)):
+        frames_in[index] = max(
+            0,
+            min(frames_in[index], max(0, total_frames - 1)),
+        )
+        frames_out[index - 1] = max(
+            0,
+            min(frames_out[index - 1], total_frames),
+        )
+    for index, span in enumerate(quantized_spans):
+        max_start_frame = _sample_to_frame_floor(
+            max(0, span.first_word_start_sample),
+            fps_num,
+            fps_den,
+        )
+        min_end_frame = _sample_to_frame_ceil(
+            max(0, span.last_word_end_sample),
+            fps_num,
+            fps_den,
+        )
+        if frames_in[index] > max_start_frame:
+            frames_in[index] = max_start_frame
+        if frames_out[index] < min_end_frame:
+            frames_out[index] = min_end_frame
+        if total_frames > 0:
+            frames_in[index] = max(
+                0,
+                min(frames_in[index], max(0, total_frames - 1)),
+            )
+            frames_out[index] = max(
+                0,
+                min(frames_out[index], total_frames),
+            )
+            if frames_out[index] <= frames_in[index]:
+                frames_out[index] = min(total_frames, frames_in[index] + 1)
+                if frames_out[index] <= frames_in[index]:
+                    frames_in[index] = max(0, frames_out[index] - 1)
+        else:
+            if frames_out[index] <= frames_in[index]:
+                frames_out[index] = frames_in[index] + 1
+        if index > 0 and frames_in[index] < frames_out[index - 1]:
+            frames_in[index] = frames_out[index - 1]
+            if frames_out[index] <= frames_in[index]:
+                frames_out[index] = min(
+                    total_frames,
+                    frames_in[index] + 1,
+                )
+    quantized_spans, frames_in, frames_out = _merge_frame_spans(
+        quantized_spans,
+        frames_in,
+        frames_out,
+    )
+    for index in range(len(quantized_spans)):
         if frames_out[index] <= frames_in[index]:
             frames_out[index] = min(total_frames, frames_in[index] + 1)
             if frames_out[index] <= frames_in[index]:
                 frames_in[index] = max(0, frames_out[index] - 1)
-        if index > 0 and frames_in[index] < frames_out[index - 1]:
-            frames_in[index] = frames_out[index - 1]
-            if frames_out[index] <= frames_in[index]:
-                frames_out[index] = min(total_frames, frames_in[index] + 1)
 
     timeline_in_frames: list[int] = []
     timeline_out_frames: list[int] = []
     cursor_frame = 0
-    for index in range(len(spans)):
+    for index in range(len(quantized_spans)):
         duration_frames = frames_out[index] - frames_in[index]
         timeline_in_frames.append(cursor_frame)
         timeline_out_frames.append(cursor_frame + duration_frames)
         cursor_frame += duration_frames
 
+    noise_floor_db = estimate_noise_floor_db(rms)
     segments: list[CutSegment] = []
     previous_audio_out: int | None = None
-    for index, span in enumerate(spans):
+    for index, span in enumerate(quantized_spans):
         timeline_in = timeline_in_frames[index]
         timeline_out = timeline_out_frames[index]
         source_in = frames_in[index]
-        video_shift = frame_to_sample(timeline_in, fps_num, fps_den) - frame_to_sample(
-            source_in, fps_num, fps_den
-        )
+        video_shift = frame_to_sample(
+            timeline_in,
+            fps_num,
+            fps_den,
+        ) - frame_to_sample(source_in, fps_num, fps_den)
         audio_timeline_in = 0 if previous_audio_out is None else previous_audio_out
         audio_source_in = audio_timeline_in - video_shift
         if audio_source_in < 0:
@@ -11079,6 +12756,16 @@ def _quantize_spans(
         duration_audio = audio_source_out - audio_source_in
         fade_in = min(span.fade_in_samples, max(0, duration_audio - 1))
         fade_out = min(span.fade_out_samples, max(0, duration_audio - fade_in))
+        source_in_sample = frame_to_sample(source_in, fps_num, fps_den)
+        source_out_sample = frame_to_sample(frames_out[index], fps_num, fps_den)
+        force_fade_in = bool(span.forced_cut_in) or (
+            _rms_at_sample(rms, source_in_sample)
+            > noise_floor_db + 12.0
+        )
+        force_fade_out = bool(span.forced_cut_out) or (
+            _rms_at_sample(rms, source_out_sample)
+            > noise_floor_db + 12.0
+        )
         segments.append(
             CutSegment(
                 clip_id=f"s{index + 1}",
@@ -11098,6 +12785,8 @@ def _quantize_spans(
                     span.last_word_end_sample,
                 ),
                 applied_join_in="hard",
+                force_fade_in=force_fade_in,
+                force_fade_out=force_fade_out,
             )
         )
         previous_audio_out = audio_timeline_out
@@ -11151,8 +12840,6 @@ def _quantize_spans(
                     current.audio_timeline_in_sample = new_boundary
                     current.applied_join_in = "j_cut"
                     applied_offsets += 1
-                elif handle_check:
-                    skipped_offsets += 1
                 else:
                     skipped_offsets += 1
             elif cut_mode == "l_cut":
@@ -11185,7 +12872,7 @@ def _quantize_spans(
 
 
 def _removed_segments_and_gaps(
-    word_nodes: Sequence[WordNode],
+    word_nodes: Sequence[Any],
     segments: Sequence[CutSegment],
     *,
     media: MediaInfo,
@@ -11673,11 +13360,28 @@ def _build_once(
         word.drop_reason = None
     clip_by_id = {clip.clip_id: clip for clip in graph.clips}
     media_samples = graph.duration_samples or media.duration_samples
+    non_speech_units = [
+        _NonSpeechUnit(
+            clip_id=clip.clip_id,
+            start_sample=clip.start_sample,
+            end_sample=clip.end_sample,
+            peak_db=clip.peak_db,
+        )
+        for clip in graph.clips
+        if clip.kind == "non_speech_audio"
+    ]
 
     for word in word_nodes:
         if word.clip_id in state.manual_drop_ids:
             word.dropped = True
             word.drop_reason = "discard"
+        elif word.word_id in state.manual_drop_word_ids:
+            word.dropped = True
+            word.drop_reason = "discard"
+    for unit in non_speech_units:
+        if unit.clip_id in state.manual_drop_ids:
+            unit.dropped = True
+            unit.drop_reason = "discard"
 
     auto_hallucination_clips: set[int] = set()
     if auto_drop_hallucinations:
@@ -11716,17 +13420,30 @@ def _build_once(
             ):
                 word.dropped = True
                 word.drop_reason = "range"
+        for unit in non_speech_units:
+            if unit.dropped:
+                continue
+            if unit.start_sample < range_end and unit.end_sample > range_start:
+                unit.dropped = True
+                unit.drop_reason = "range"
 
     for word in word_nodes:
         if word.word_id in state.extra_dropped_word_ids and not word.dropped:
             word.dropped = True
             word.drop_reason = "auto_action"
 
-    if not any(not word.dropped for word in word_nodes):
-        raise PlannerError("no kept words after discards")
+    units: list[Any] = [*word_nodes, *non_speech_units]
+    units.sort(
+        key=lambda unit: (
+            int(unit.acoustic_start_sample),
+            0 if isinstance(unit, WordNode) else 1,
+        )
+    )
+    if not any(not unit.dropped for unit in units):
+        raise PlannerError("no kept units after discards")
 
     spans = _build_spans(
-        word_nodes,
+        units,
         spacing=spacing,
         rms=rms,
         media_samples=media_samples,
@@ -11746,7 +13463,7 @@ def _build_once(
         media.fps_den,
     )
     removed, long_gaps = _removed_segments_and_gaps(
-        word_nodes,
+        units,
         segments,
         media=media,
         media_samples=media_samples,
@@ -11762,7 +13479,13 @@ def _build_once(
         clip_words = [word for word in word_nodes if word.clip_id == clip_id]
         if clip_words and all(word.dropped for word in clip_words):
             drop_clip_ids.add(clip_id)
+    for unit in non_speech_units:
+        if unit.dropped:
+            drop_clip_ids.add(unit.clip_id)
     dropped_clip_ids = sorted(drop_clip_ids)
+    dropped_word_ids = sorted(
+        word.word_id for word in word_nodes if word.dropped
+    )
 
     aligned_clip_ids = sorted(
         {
@@ -11807,6 +13530,7 @@ def _build_once(
         skipped_tokenless_clip_ids=skipped_tokenless_clip_ids,
         aligner_error=None,
         dropped_clip_ids=dropped_clip_ids,
+        dropped_word_ids=dropped_word_ids,
         confirmed_keep_clip_ids=sorted(state.keep_clip_ids),
         confirm_verify_clip_ids=sorted(state.confirm_verify_clip_ids),
         confirm_drop_clip_ids=sorted(state.confirm_drop_clip_ids),
@@ -11974,6 +13698,9 @@ def build_cut_plan(
     auto_drop_retakes: bool = False,
     discard_ranges: Sequence[DiscardRange] | None = None,
     discard_clip_ids: Sequence[int] | None = None,
+    discard_word_ids: Sequence[int] | None = None,
+    add_discard_word_ids: Sequence[int] = (),
+    remove_discard_word_ids: Sequence[int] = (),
     confirm_keep_clip_ids: Sequence[int] | None = None,
     update_mode: str = "replace",
     add_discard_clip_ids: Sequence[int] = (),
@@ -12012,9 +13739,12 @@ def build_cut_plan(
         work=work,
         update_mode=update_mode,
         discard_clip_ids=discard_clip_ids,
+        discard_word_ids=discard_word_ids,
         confirm_keep_clip_ids=confirm_keep_clip_ids,
         add_discard_clip_ids=add_discard_clip_ids,
         remove_discard_clip_ids=remove_discard_clip_ids,
+        add_discard_word_ids=add_discard_word_ids,
+        remove_discard_word_ids=remove_discard_word_ids,
         add_confirm_keep_clip_ids=add_confirm_keep_clip_ids,
         confirm_drop_clip_ids=confirm_drop_clip_ids,
         add_confirm_drop_clip_ids=add_confirm_drop_clip_ids,
@@ -12845,6 +14575,86 @@ def _uv_available() -> bool:
     return shutil.which("uv") is not None
 
 
+def _cuda_tag_from_version(version: str) -> str:
+    match = re.search(r"\+cu(\d+)", version)
+    return match.group(1) if match else ""
+
+
+def _expected_torch_cuda_tag(torch_module: Any) -> str:
+    version_tag = _cuda_tag_from_version(str(getattr(torch_module, "__version__", "")))
+    if version_tag:
+        return version_tag
+    version_info = getattr(torch_module, "version", None)
+    cuda_version = str(getattr(version_info, "cuda", "") or "")
+    return re.sub(r"[^0-9]", "", cuda_version)
+
+
+def verify_align_runtime() -> dict[str, Any]:
+    """Fail closed when torch/torchaudio CUDA builds diverge or MMS_FA is missing.
+
+    A CUDA-enabled ``torch`` must be paired with a ``torchaudio`` wheel from the
+    same PyTorch index; silently accepting a CPU-only wheel is forbidden.
+    """
+    try:
+        import torch
+    except Exception as exc:
+        raise SetupError(
+            "Extra align incompleto: torch nao instalado "
+            f"({exc}). Rode uv sync --extra align."
+        ) from exc
+    try:
+        import torchaudio
+    except Exception as exc:
+        raise SetupError(
+            "Extra align incompleto: torchaudio nao instalado "
+            f"({exc}). Rode uv sync --extra align."
+        ) from exc
+
+    try:
+        cuda_available = bool(torch.cuda.is_available())
+    except Exception as exc:
+        raise SetupError(f"Falha ao consultar CUDA do torch: {exc}") from exc
+
+    torch_version = str(getattr(torch, "__version__", ""))
+    torchaudio_version = str(getattr(torchaudio, "__version__", ""))
+    expected_tag = _expected_torch_cuda_tag(torch)
+    torchaudio_tag = _cuda_tag_from_version(torchaudio_version)
+
+    if cuda_available and (
+        not torchaudio_tag or (expected_tag and torchaudio_tag != expected_tag)
+    ):
+        raise SetupError(
+            "Mismatch de indice PyTorch/torchaudio: torch "
+            f"{torch_version or 'desconhecido'} e torchaudio "
+            f"{torchaudio_version or 'desconhecido'} com CUDA ativo. "
+            "Instale o wheel torchaudio do mesmo indice CUDA (pytorch-cu128) "
+            "com uv sync --extra align; wheel CPU nao e aceito com GPU NVIDIA."
+        )
+    if expected_tag and torchaudio_tag and expected_tag != torchaudio_tag:
+        raise SetupError(
+            "Mismatch de indice PyTorch/torchaudio: torch "
+            f"{torch_version or 'desconhecido'} (cu{expected_tag}) e torchaudio "
+            f"{torchaudio_version or 'desconhecido'} (cu{torchaudio_tag}). "
+            "Rode uv sync --extra align com o mesmo indice."
+        )
+
+    pipelines = getattr(torchaudio, "pipelines", None)
+    if getattr(pipelines, "MMS_FA", None) is None:
+        raise SetupError(
+            "torchaudio instalado sem torchaudio.pipelines.MMS_FA. "
+            "Rode uv sync --extra align e confira o indice CUDA do PyTorch."
+        )
+
+    return {
+        "ok": True,
+        "torch": torch_version,
+        "torchaudio": torchaudio_version,
+        "cuda_available": cuda_available,
+        "cuda_tag": expected_tag or torchaudio_tag,
+        "mms_fa": True,
+    }
+
+
 def _mcp_command() -> list[str]:
     project_root = _project_root()
     if project_root is not None and _uv_available():
@@ -12912,6 +14722,8 @@ def run(
             f"target directory does not exist: {target}; "
             "create it first or pass --create"
         )
+    if self_check:
+        verify_align_runtime()
     try:
         summary = register_mcp_package(
             target_dir,
@@ -12935,7 +14747,7 @@ def run(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="vf-cut-setup-local")
-    parser.add_argument("target_dir", help="local OpenCode project directory")
+    parser.add_argument("target_dir", nargs="?", help="local OpenCode project directory")
     parser.add_argument(
         "--create",
         action="store_true",
@@ -12946,7 +14758,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="skip FFmpeg/CUDA/NVENC self-check",
     )
+    parser.add_argument(
+        "--check-align",
+        action="store_true",
+        help="only verify torch/torchaudio CUDA alignment and MMS_FA availability",
+    )
     args = parser.parse_args(argv)
+
+    if args.check_align:
+        if args.target_dir is not None:
+            parser.error("--check-align does not accept target_dir")
+        try:
+            result = verify_align_runtime()
+        except SetupError as exc:
+            print(f"vf-cut setup failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.target_dir is None:
+        parser.error("target_dir is required unless --check-align is used")
 
     try:
         summary = run(
@@ -13030,7 +14860,7 @@ def _tokens(text: str) -> list[str]:
 
 
 def compute_plan_signature(plan: CutPlan) -> str:
-    """Return a deterministic SHA-256 of plan version and audio/video segments."""
+    """Return a deterministic SHA-256 of plan version and cut segments."""
     payload = {
         "version": plan.version,
         "segments": [
@@ -13041,6 +14871,8 @@ def compute_plan_signature(plan: CutPlan) -> str:
                 "audio_source_out_sample": segment.audio_source_out_sample,
                 "fade_in_samples": segment.fade_in_samples,
                 "fade_out_samples": segment.fade_out_samples,
+                "force_fade_in": segment.force_fade_in,
+                "force_fade_out": segment.force_fade_out,
             }
             for segment in plan.segments
         ],
@@ -13090,7 +14922,7 @@ def render_edited_audio_16k(
     plan: CutPlan,
     audio_16k: np.ndarray,
 ) -> tuple[np.ndarray, list[dict[str, object]]]:
-    """Concatenate segment audio in memory with exact linear fades."""
+    """Concatenate edited audio applying linear fades and returning seams."""
     audio = np.asarray(audio_16k, dtype=np.float32)
     if audio.ndim != 1:
         raise ValueError("audio_16k must be one-dimensional")
@@ -13115,24 +14947,30 @@ def render_edited_audio_16k(
     seams: list[dict[str, object]] = []
     cumulative = 0
     previous_clip_id = ""
+    previous_segment = None
     for index, (segment, size) in enumerate(segment_specs):
-        if index > 0:
+        if index > 0 and previous_segment is not None:
             seam_edit_sec = cumulative / VERIFY_SAMPLE_RATE
-            risky = any(
-                abs(item.edit_sec - seam_edit_sec) <= SEAM_RISKY_TOLERANCE_SEC
-                or item.clip_id in {previous_clip_id, segment.clip_id}
-                for item in plan.risky_cuts
+            risky = bool(
+                previous_segment.force_fade_out
+                or segment.force_fade_in
+                or any(
+                    abs(item.edit_sec - seam_edit_sec) <= SEAM_RISKY_TOLERANCE_SEC
+                    or item.clip_id in {previous_clip_id, segment.clip_id}
+                    for item in plan.risky_cuts
+                )
             )
             seams.append(
                 {
                     "seam_edit_sec": round(seam_edit_sec, 6),
                     "left_clip_id": previous_clip_id,
                     "right_clip_id": segment.clip_id,
-                    "risky": bool(risky),
+                    "risky": risky,
                 }
             )
         cumulative += size
         previous_clip_id = segment.clip_id
+        previous_segment = segment
     return rendered, seams
 
 
@@ -13197,6 +15035,7 @@ def _risky_seams(
     risky_indices: set[int] = set()
     segments_by_clip = {segment.clip_id: segment for segment in plan.segments}
     dropped_clip_ids = set(plan.dropped_clip_ids)
+    dropped_word_ids = set(plan.dropped_word_ids)
     retake_clip_ids = {
         clip.clip_id
         for clip in graph.clips
@@ -13207,16 +15046,27 @@ def _risky_seams(
         for word in graph.words
         if "RETAKE_CANDIDATE" in word.flags
     }
+    trim_clip_ids = {trim.clip_id for trim in plan.applied_trims}
     trim_words = [
         word
         for word in graph.words
-        if word.dropped and word.drop_reason in {"trim", "range"}
+        if (
+            word.dropped
+            and (
+                word.drop_reason in {"trim", "range"}
+                or word.clip_id in trim_clip_ids
+            )
+        )
+        or word.word_id in dropped_word_ids
     ]
     for index, seam in enumerate(seams):
         seam_sec = float(seam["seam_edit_sec"])
         left = segments_by_clip.get(str(seam["left_clip_id"]))
         right = segments_by_clip.get(str(seam["right_clip_id"]))
         risky = False
+        if left is not None and right is not None:
+            if left.force_fade_out or right.force_fade_in:
+                risky = True
         for item in plan.risky_cuts:
             if (
                 abs(item.edit_sec - seam_sec) <= SEAM_RISKY_TOLERANCE_SEC
@@ -13224,7 +15074,7 @@ def _risky_seams(
             ):
                 risky = True
                 break
-        if not risky and plan.applied_trims:
+        if not risky and plan.applied_trims and not trim_words:
             risky = True
         if not risky and left is not None and right is not None:
             gap_start = left.audio_source_out_sample
@@ -13252,6 +15102,18 @@ def _risky_seams(
                     if (
                         clip.end_sample > min(gap_start, gap_end) - 48000
                         and clip.start_sample < max(gap_start, gap_end) + 48000
+                    ):
+                        risky = True
+                        break
+            if not risky:
+                low_gap = min(gap_start, gap_end) - 48000
+                high_gap = max(gap_start, gap_end) + 48000
+                for word in graph.words:
+                    if word.word_id not in retake_words or not word.dropped:
+                        continue
+                    if (
+                        word.acoustic_end_sample > low_gap
+                        and word.acoustic_start_sample < high_gap
                     ):
                         risky = True
                         break
@@ -13313,68 +15175,64 @@ def _transcribe_windows(
     hotwords: str | None,
     model_factory: Callable[..., Any] | None,
 ) -> tuple[list[dict[str, object]], list[str]]:
+    del plan
     if not windows:
         return [], []
     requested_device = "cuda" if detect_cuda_available() else "cpu"
     compute_type = "float16" if requested_device == "cuda" else "int8"
-    model: Any = None
+    model = asr._load_model(
+        model_size,
+        device=requested_device,
+        compute_type=compute_type,
+        model_factory=model_factory,
+    )
     heard: list[dict[str, object]] = []
     texts: list[str] = []
-    try:
-        model = asr._load_model(
-            model_size,
-            device=requested_device,
-            compute_type=compute_type,
-            model_factory=model_factory,
-        )
-        for start, end in windows:
-            window_audio = rendered[start:end]
-            if window_audio.size == 0:
-                continue
-            kwargs: dict[str, object] = {
-                "language": language or None,
-                "word_timestamps": True,
-                "condition_on_previous_text": False,
-                "vad_filter": False,
-                "beam_size": 5,
-            }
-            if hotwords:
-                kwargs["hotwords"] = hotwords
-            segments, _info = model.transcribe(window_audio, **kwargs)
-            window_offset_sec = start / VERIFY_SAMPLE_RATE
-            for segment in segments:
-                text = str(_value(segment, "text", "") or "").strip()
-                if text:
-                    texts.append(text)
-                seg_start = float(_value(segment, "start", 0.0) or 0.0)
-                for raw_word in _value(segment, "words", None) or []:
-                    word = str(_value(raw_word, "word", "") or "").strip()
-                    if not word:
-                        continue
-                    word_start = float(
-                        _value(raw_word, "start", seg_start) or seg_start
-                    )
-                    word_end = float(
-                        _value(raw_word, "end", word_start) or word_start
-                    )
+    for start, end in windows:
+        window_audio = rendered[start:end]
+        if window_audio.size == 0:
+            continue
+        candidates: dict[str, object] = {
+            "language": language or None,
+            "word_timestamps": True,
+            "condition_on_previous_text": False,
+        }
+        if hotwords:
+            candidates["hotwords"] = hotwords
+        kwargs = asr._supported_transcribe_kwargs(model.transcribe, candidates)
+        segments, _info = model.transcribe(window_audio, **kwargs)
+        window_offset_sec = start / VERIFY_SAMPLE_RATE
+        for segment in segments:
+            text = str(_value(segment, "text", "") or "").strip()
+            if text:
+                texts.append(text)
+            seg_start = float(_value(segment, "start", 0.0) or 0.0)
+            for raw_word in _value(segment, "words", None) or []:
+                word = str(_value(raw_word, "word", "") or "").strip()
+                if not word:
+                    continue
+                word_start = float(
+                    _value(raw_word, "start", seg_start) or seg_start
+                )
+                word_end = float(
+                    _value(raw_word, "end", word_start) or word_start
+                )
+                heard.append(
+                    {
+                        "word": word,
+                        "start_sec": round(window_offset_sec + word_start, 3),
+                        "end_sec": round(window_offset_sec + word_end, 3),
+                    }
+                )
+            if not (_value(segment, "words", None) or []):
+                for token in _tokens(text):
                     heard.append(
                         {
-                            "word": word,
-                            "start_sec": round(window_offset_sec + word_start, 3),
-                            "end_sec": round(window_offset_sec + word_end, 3),
+                            "word": token,
+                            "start_sec": round(window_offset_sec + seg_start, 3),
+                            "end_sec": round(window_offset_sec + seg_start, 3),
                         }
                     )
-                if not (_value(segment, "words", None) or []):
-                    for token in _tokens(text):
-                        heard.append(
-                            {
-                                "word": token,
-                                "start_sec": round(window_offset_sec + seg_start, 3),
-                                "end_sec": round(window_offset_sec + seg_start, 3),
-                            }
-                        )
-    finally:
-        asr.unload_asr_models()
     return heard, texts
 
 
@@ -13499,42 +15357,49 @@ def run_read_only_verify(
     if not force_verify:
         cached = _cache_summary(work, signature)
         if cached is not None:
+            asr.unload_asr_models()
             return cached
 
-    rendered, seams = render_edited_audio_16k(plan, audio)
-    max_allowed_ms = max(plan.spacing.sentence_gap_ms + 350, 750)
-    noise_floor_db = (
-        graph.noise_floor_db
-        if np.isfinite(graph.noise_floor_db)
-        else estimate_noise_floor_db(np.empty(0, dtype=np.float64))
-    )
-    hf_floor_db = (
-        graph.hf_noise_floor_db
-        if np.isfinite(graph.hf_noise_floor_db)
-        else estimate_hf_noise_floor_db(np.empty(0, dtype=np.float64))
-    )
-    dead = detect_dead_silences(
-        rendered,
-        noise_floor_db=noise_floor_db,
-        hf_floor_db=hf_floor_db,
-        max_allowed_silence_ms=max_allowed_ms,
-    )
-    windows = _select_windows(
-        plan,
-        graph,
-        rendered,
-        seams,
-        full_verify=full_verify,
-    )
-    heard, texts = _transcribe_windows(
-        windows,
-        rendered,
-        plan=plan,
-        language=language,
-        model_size=model_size,
-        hotwords=hotwords,
-        model_factory=model_factory,
-    )
+    dead: list[dict[str, object]] = []
+    heard: list[dict[str, object]] = []
+    texts: list[str] = []
+    try:
+        rendered, seams = render_edited_audio_16k(plan, audio)
+        max_allowed_ms = max(plan.spacing.sentence_gap_ms + 350, 750)
+        noise_floor_db = (
+            graph.noise_floor_db
+            if np.isfinite(graph.noise_floor_db)
+            else estimate_noise_floor_db(np.empty(0, dtype=np.float64))
+        )
+        hf_floor_db = (
+            graph.hf_noise_floor_db
+            if np.isfinite(graph.hf_noise_floor_db)
+            else estimate_hf_noise_floor_db(np.empty(0, dtype=np.float64))
+        )
+        dead = detect_dead_silences(
+            rendered,
+            noise_floor_db=noise_floor_db,
+            hf_floor_db=hf_floor_db,
+            max_allowed_silence_ms=max_allowed_ms,
+        )
+        windows = _select_windows(
+            plan,
+            graph,
+            rendered,
+            seams,
+            full_verify=full_verify,
+        )
+        heard, texts = _transcribe_windows(
+            windows,
+            rendered,
+            plan=plan,
+            language=language,
+            model_size=model_size,
+            hotwords=hotwords,
+            model_factory=model_factory,
+        )
+    finally:
+        asr.unload_asr_models()
     repetitions = _heard_repetitions(heard, plan)
     elapsed = time.perf_counter() - started
 
@@ -13706,7 +15571,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from vf_cut import aligner, asr, models
+from vf_cut import aligner, asr, models, phonetics
 
 
 def _raw_word(
@@ -13759,7 +15624,7 @@ class _FakePipeline:
         return [], info
 
 
-def test_build_macro_chunks_splits_long_continuous_speech() -> None:
+def test_build_macro_chunks_45s_continuous_speech_uses_overlap() -> None:
     sample_rate = asr.ASR_SAMPLE_RATE
     audio = np.zeros(sample_rate * 45, dtype=np.float32)
     bins = 45 * 100
@@ -13772,13 +15637,115 @@ def test_build_macro_chunks_splits_long_continuous_speech() -> None:
         noise_floor_db=-60.0,
     )
     assert non_speech == []
-    assert len(chunks) >= 2
-    max_samples = int(asr.MACRO_CHUNK_MAX_SEC * models.SAMPLE_RATE)
-    for start, end in chunks:
-        assert end > start
-        assert end - start <= max_samples
-    assert chunks[0][0] == 0
-    assert chunks[-1][1] == audio.size * models.SAMPLE_RATE // sample_rate
+    assert len(chunks) == 2
+    assert all(isinstance(chunk, asr.MacroChunk) for chunk in chunks)
+    max_samples = int(asr.MACRO_CHUNK_MAX_SEC * sample_rate)
+    for chunk in chunks:
+        assert chunk.end_sample_16k > chunk.start_sample_16k
+        assert chunk.end_sample_16k - chunk.start_sample_16k <= max_samples
+    assert chunks[0].start_sample_16k == 0
+    assert chunks[-1].end_sample_16k == audio.size
+    overlap_expected = int(round(asr.MACRO_CHUNK_OVERLAP_SEC * sample_rate))
+    assert chunks[0].overlap_right_samples == overlap_expected
+    assert chunks[1].overlap_left_samples == overlap_expected
+    assert (
+        chunks[0].end_sample_16k - chunks[1].start_sample_16k
+        == overlap_expected
+    )
+
+
+def test_build_macro_chunks_45s_continuous_speech_prefers_breath_pause() -> None:
+    sample_rate = asr.ASR_SAMPLE_RATE
+    audio = np.zeros(sample_rate * 45, dtype=np.float32)
+    bins = 45 * 100
+    vad = np.ones(bins, dtype=np.float64)
+    rms = np.full(bins, -20.0, dtype=np.float64)
+    vad[2000:2020] = 0.05
+    chunks, non_speech = asr.build_macro_chunks(
+        audio,
+        vad,
+        rms,
+        noise_floor_db=-60.0,
+    )
+    assert non_speech == []
+    assert len(chunks) == 2
+    split_sample = ((2000 + 2020) // 2) * asr.BIN_SAMPLES_16K
+    assert chunks[0].end_sample_16k == split_sample
+    assert chunks[1].start_sample_16k == split_sample
+    assert chunks[0].overlap_right_samples == 0
+    assert chunks[1].overlap_left_samples == 0
+    assert chunks[0].start_sample_16k == 0
+    assert chunks[-1].end_sample_16k == audio.size
+    max_samples = int(asr.MACRO_CHUNK_MAX_SEC * sample_rate)
+    assert all(
+        chunk.end_sample_16k - chunk.start_sample_16k <= max_samples
+        for chunk in chunks
+    )
+
+
+def test_build_macro_chunks_splits_70s_continuous_speech() -> None:
+    sample_rate = asr.ASR_SAMPLE_RATE
+    audio = np.zeros(sample_rate * 70, dtype=np.float32)
+    bins = 70 * 100
+    vad = np.ones(bins, dtype=np.float64)
+    rms = np.full(bins, -20.0, dtype=np.float64)
+    chunks, non_speech = asr.build_macro_chunks(
+        audio,
+        vad,
+        rms,
+        noise_floor_db=-60.0,
+    )
+    assert non_speech == []
+    assert len(chunks) >= 3
+    max_samples = int(asr.MACRO_CHUNK_MAX_SEC * sample_rate)
+    for chunk in chunks:
+        assert chunk.end_sample_16k > chunk.start_sample_16k
+        assert chunk.end_sample_16k - chunk.start_sample_16k <= max_samples
+    assert chunks[0].start_sample_16k == 0
+    assert chunks[-1].end_sample_16k == audio.size
+
+
+def test_deduplicate_overlap_words_keeps_higher_context_occurrence() -> None:
+    sample_rate_16k = asr.ASR_SAMPLE_RATE
+    sample_rate_48k = models.SAMPLE_RATE
+    left_chunk = asr.MacroChunk(
+        start_sample_16k=0,
+        end_sample_16k=30 * sample_rate_16k,
+        overlap_right_samples=8000,
+    )
+    right_chunk = asr.MacroChunk(
+        start_sample_16k=int(29.5 * sample_rate_16k),
+        end_sample_16k=45 * sample_rate_16k,
+        overlap_left_samples=8000,
+    )
+    midpoint = int(29.75 * sample_rate_48k)
+    duplicate_left = _raw_word(
+        "fronteira",
+        midpoint - 2400,
+        midpoint + 2400,
+    )
+    duplicate_right = _raw_word(
+        "fronteira",
+        midpoint - 2400,
+        midpoint + 2400,
+    )
+    unique_left = _raw_word(
+        "esquerda",
+        int(29.6 * sample_rate_48k) - 2400,
+        int(29.6 * sample_rate_48k) + 2400,
+    )
+    unique_right = _raw_word(
+        "direita",
+        int(29.8 * sample_rate_48k) - 2400,
+        int(29.8 * sample_rate_48k) + 2400,
+    )
+    deduped = asr.deduplicate_overlap_words(
+        [
+            (left_chunk, [unique_left, duplicate_left]),
+            (right_chunk, [duplicate_right, unique_right]),
+        ]
+    )
+    assert deduped == [unique_left, duplicate_left, unique_right]
 
 
 def test_build_macro_chunks_breaks_at_long_silence_and_flags_loud_noise() -> None:
@@ -13822,9 +15789,9 @@ def test_build_macro_chunks_splits_speech_on_one_point_two_second_silence() -> N
         noise_floor_db=-60.0,
     )
     assert len(chunks) == 2
-    assert chunks[0][1] <= 620 * 480
-    assert chunks[1][0] >= 780 * 480
-    assert chunks[0][1] < chunks[1][0]
+    assert chunks[0].end_sample_16k <= 620 * 160
+    assert chunks[1].start_sample_16k >= 780 * 160
+    assert chunks[0].end_sample_16k < chunks[1].start_sample_16k
 
 
 def test_compute_vad_probs_10ms_maps_fake_outputs() -> None:
@@ -13945,7 +15912,8 @@ def test_transcribe_audio_batched_filters_hallucinations_and_passes_kwargs(
     _size, kwargs = fake_model.calls[0]
     assert kwargs["word_timestamps"] is True
     assert kwargs["condition_on_previous_text"] is False
-    assert kwargs["vad_filter"] is False
+    assert "vad_filter" not in kwargs
+    assert "beam_size" not in kwargs
     assert "OpenCode" in str(kwargs["hotwords"])
     assert kwargs["initial_prompt"] == "prompt inicial"
 
@@ -13979,7 +15947,108 @@ def test_transcribe_audio_batched_uses_batched_pipeline_without_factory(
     assert kwargs["batch_size"] == asr.DEFAULT_CPU_BATCH_SIZE
     assert kwargs["word_timestamps"] is True
     assert kwargs["condition_on_previous_text"] is False
-    assert kwargs["vad_filter"] is False
+    assert "vad_filter" not in kwargs
+
+
+def test_transcribe_audio_batched_filters_kwargs_to_installed_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(asr, "detect_cuda_available", lambda: False)
+
+    class _StrictPipeline:
+        instances: list[_StrictPipeline] = []
+
+        def __init__(self, model: object) -> None:
+            self.model = model
+            self.calls: list[dict[str, object]] = []
+            _StrictPipeline.instances.append(self)
+
+        def transcribe(
+            self,
+            audio: np.ndarray,
+            *,
+            language: str | None = None,
+            word_timestamps: bool = False,
+            batch_size: int = 8,
+        ) -> tuple[list[SimpleNamespace], SimpleNamespace]:
+            del audio
+            self.calls.append(
+                {
+                    "language": language,
+                    "word_timestamps": word_timestamps,
+                    "batch_size": batch_size,
+                }
+            )
+            info = SimpleNamespace(language="pt", language_probability=1.0)
+            return [], info
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, *, device: str, compute_type: str) -> None:
+            del model_size, device, compute_type
+
+    monkeypatch.setattr(asr, "WhisperModel", _FakeWhisperModel)
+    monkeypatch.setattr(asr, "BatchedInferencePipeline", _StrictPipeline)
+    audio = np.zeros(asr.ASR_SAMPLE_RATE * 2, dtype=np.float32)
+    rms = np.full(200, -20.0, dtype=np.float64)
+    result = asr.transcribe_audio_batched(
+        audio,
+        rms,
+        glossary=["OpenCode"],
+        initial_prompt="prompt inicial",
+        vad_probs_fn=lambda _audio: np.ones(200),
+    )
+    assert result.chunk_count == 1
+    assert len(_StrictPipeline.instances) == 1
+    assert _StrictPipeline.instances[0].calls == [
+        {
+            "language": "pt",
+            "word_timestamps": True,
+            "batch_size": asr.DEFAULT_CPU_BATCH_SIZE,
+        }
+    ]
+
+
+def test_transcribe_audio_batched_uses_model_when_pipeline_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(asr, "detect_cuda_available", lambda: False)
+    monkeypatch.setattr(asr, "BatchedInferencePipeline", None)
+    segments = [
+        SimpleNamespace(
+            start=0.0,
+            end=1.0,
+            text="ok",
+            words=[SimpleNamespace(word="ok", start=0.2, end=0.4, probability=0.9)],
+            compression_ratio=1.0,
+            no_speech_prob=0.0,
+        )
+    ]
+    fake_model = _FakeModel(segments)
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, *, device: str, compute_type: str) -> None:
+            del model_size, device, compute_type
+            self._model = fake_model
+
+        def transcribe(self, audio: np.ndarray, **kwargs: object) -> tuple[
+            list[SimpleNamespace], SimpleNamespace
+        ]:
+            return self._model.transcribe(audio, **kwargs)
+
+    monkeypatch.setattr(asr, "WhisperModel", _FakeWhisperModel)
+    audio = np.zeros(asr.ASR_SAMPLE_RATE * 2, dtype=np.float32)
+    rms = np.full(200, -20.0, dtype=np.float64)
+    result = asr.transcribe_audio_batched(
+        audio,
+        rms,
+        vad_probs_fn=lambda _audio: np.ones(200),
+    )
+    assert result.chunk_count == 1
+    assert [word.text for word in result.words] == ["ok"]
+    assert len(fake_model.calls) == 1
+    _size, kwargs = fake_model.calls[0]
+    assert kwargs["word_timestamps"] is True
+    assert "batch_size" not in kwargs
 
 
 def test_transcribe_audio_batched_falls_back_cuda_to_cpu(
@@ -14063,6 +16132,50 @@ def test_alignment_helpers_normalize_numbers_pt_en_it() -> None:
     result = aligner.normalize_token_for_mms("Olá, d'água! 42", "pt")
     assert set(result) <= set("abcdefghijklmnopqrstuvwxyz'*")
     assert result == "olad'aguaquarentaedois"
+
+
+def test_phonetics_normalize_word_for_mms_technical_terms() -> None:
+    normalize = phonetics.normalize_word_for_mms
+    assert normalize("2026") == "dois mil e vinte e seis"
+    assert normalize("3060") == "tres mil e sessenta"
+    assert normalize("v5.5") == "ve cinco ponto cinco"
+    assert normalize("4.1") == "quatro ponto um"
+    assert normalize("R$ 500") == "quinhentos reais"
+    assert normalize("€ 60") == "sessenta euros"
+    assert normalize("$ 20") == "vinte dolares"
+    assert normalize("80%") == "oitenta por cento"
+    expected_acronyms = {
+        "MCP": "eme ce pe",
+        "API": "a pe i",
+        "LLM": "ele ele eme",
+        "OBS": "o be esse",
+        "SQL": "esse que ele",
+        "CPU": "ce pe u",
+        "GPU": "ge pe u",
+        "CLI": "ce ele i",
+        "SDK": "esse de ca",
+        "FPS": "efe pe esse",
+        "CSV": "ce esse ve",
+        "PDF": "pe de efe",
+        "HTML": "aga te eme ele",
+        "CSS": "ce esse esse",
+        "IA": "i a",
+        "AI": "ei ai",
+        "URL": "u erre ele",
+        "VRAM": "ve ram",
+        "JSON": "djeison",
+        "CUDA": "cuda",
+        "NLE": "ene ele e",
+        "XML": "xis eme ele",
+        "MP4": "eme pe quatro",
+        "WAV": "dabliu a ve",
+    }
+    for acronym, expected in expected_acronyms.items():
+        assert normalize(acronym) == expected
+    assert normalize("GPT-4o") == "ge pe te quatro o"
+    assert normalize("...") == ""
+    assert normalize("Olá, d'água! 42") == "ola d'agua quarenta e dois"
+    assert normalize("Ação, 21!") == "acao vinte e um"
 
 
 class _RecordingModel:
@@ -14177,7 +16290,7 @@ def test_align_words_global_tokenless_words_and_monotonic_overlap() -> None:
     assert nodes[0].phonetic_end_sample <= nodes[1].phonetic_start_sample
 
 
-def test_align_words_global_cache_aligned_words_json(tmp_path: Path) -> None:
+def test_align_words_global_writes_v6_and_compat_caches(tmp_path: Path) -> None:
     vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
     model = _RecordingModel(_strong_logits(token_frames=(8, 9, 10)))
     bundle = _FakeBundle(model, vocab)
@@ -14192,12 +16305,23 @@ def test_align_words_global_cache_aligned_words_json(tmp_path: Path) -> None:
         bundle_loader=lambda _device: bundle,
     )
     assert error is None
-    cache_path = tmp_path / "aligned_words.json"
+    cache_path = tmp_path / "mms_aligned_words.json"
+    compat_path = tmp_path / "aligned_words.json"
     assert cache_path.is_file()
+    assert compat_path.is_file()
     payload = json.loads(cache_path.read_text(encoding="utf-8"))
     assert payload["version"] == "6.0"
     assert payload["backend"] == "mms_fa"
     assert len(payload["words"]) == 1
+    compat = json.loads(compat_path.read_text(encoding="utf-8"))
+    assert compat["version"] == "6.0"
+    entries = compat["entries"]
+    assert isinstance(entries, dict) and entries
+    compat_words = [item for items in entries.values() for item in items]
+    assert len(compat_words) == 1
+    assert compat_words[0]["text"] == "abc"
+    assert compat_words[0]["start_sample"] == nodes[0].phonetic_start_sample
+    assert compat_words[0]["end_sample"] == nodes[0].phonetic_end_sample
     assert len(model.calls) == 1
 
     cached_nodes, cached_error = aligner.align_words_global(
@@ -14243,6 +16367,129 @@ def test_align_words_global_subdivides_windows_over_60s() -> None:
         <= nodes[index + 1].phonetic_start_sample
         for index in range(len(nodes) - 1)
     )
+
+
+def test_align_words_global_drift_over_1_5s_falls_back_to_whisper() -> None:
+    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    model = _RecordingModel(_strong_logits(token_frames=(1, 2, 3), frames=20))
+    bundle = _FakeBundle(model, vocab)
+    audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 8, dtype=np.float32)
+    word = _raw_word("abc", 48000, 288000)
+    nodes, error = aligner.align_words_global(
+        [word],
+        audio,
+        language="pt",
+        device="cpu",
+        bundle_loader=lambda _device: bundle,
+    )
+    assert error is None
+    assert aligner.MAX_ALIGN_DRIFT_SEC == 1.5
+    node = nodes[0]
+    assert node.align_source == "whisper_fallback"
+    assert node.align_score == 0.0
+    assert node.phonetic_start_sample == 48000
+    assert node.phonetic_end_sample == 288000
+
+
+def test_align_words_global_tokenless_middle_word_preserves_neighbors() -> None:
+    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    logits = np.zeros((30, 4), dtype=np.float64)
+    logits[:, 0] = 8.0
+    for frame, token_id in zip(
+        (5, 6, 7, 12, 13, 14), (1, 2, 3, 1, 2, 3), strict=True
+    ):
+        logits[frame, :] = 0.0
+        logits[frame, token_id] = 8.0
+    model = _RecordingModel(logits)
+    bundle = _FakeBundle(model, vocab)
+    audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 2, dtype=np.float32)
+    words = [
+        _raw_word("abc", 24000, 48000),
+        _raw_word("...", 48000, 60000),
+        _raw_word("abc", 60000, 84000),
+    ]
+    nodes, error = aligner.align_words_global(
+        words,
+        audio,
+        language="pt",
+        device="cpu",
+        bundle_loader=lambda _device: bundle,
+    )
+    assert error is None
+    assert [node.align_source for node in nodes] == [
+        "mms",
+        "whisper_fallback",
+        "mms",
+    ]
+    assert all(node.phonetic_start_sample < node.phonetic_end_sample for node in nodes)
+    assert nodes[0].phonetic_end_sample <= nodes[1].phonetic_start_sample
+    assert nodes[1].phonetic_end_sample <= nodes[2].phonetic_start_sample
+
+
+def test_align_words_global_retries_cuda_oom_on_cpu_and_clears_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    model = _RecordingModel(np.zeros((1, 4), dtype=np.float64))
+    bundle = _FakeBundle(model, vocab)
+    audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 2, dtype=np.float32)
+    calls: list[str] = []
+    cleared: list[str] = []
+
+    def fake_forward(model_arg: object, waveform: np.ndarray, device: str) -> np.ndarray:
+        del model_arg, waveform
+        calls.append(device)
+        if device.startswith("cuda"):
+            raise RuntimeError("CUDA out of memory")
+        return _strong_logits(token_frames=(8, 9, 10))
+
+    monkeypatch.setattr(aligner, "_forward_emissions", fake_forward)
+    monkeypatch.setattr(aligner, "_empty_cuda_cache", lambda: cleared.append("clear"))
+    nodes, error = aligner.align_words_global(
+        [_raw_word("abc", 24000, 38400)],
+        audio,
+        language="pt",
+        device="cuda",
+        bundle_loader=lambda _device: bundle,
+    )
+    assert error is None
+    assert calls == ["cuda", "cpu"]
+    assert cleared
+    assert nodes[0].align_source == "mms"
+
+
+def test_align_words_global_clears_cuda_cache_per_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    model = _RecordingModel(np.zeros((1, 4), dtype=np.float64))
+    bundle = _FakeBundle(model, vocab)
+    audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 80, dtype=np.float32)
+    words = [
+        _raw_word("abc", seconds * models.SAMPLE_RATE, (seconds + 1) * models.SAMPLE_RATE)
+        for seconds in range(0, 71, 10)
+    ]
+    forward_calls: list[int] = []
+    cleared: list[int] = []
+
+    def fake_forward(model_arg: object, waveform: np.ndarray, device: str) -> np.ndarray:
+        del model_arg, device
+        forward_calls.append(int(np.asarray(waveform).size))
+        return _strong_logits(token_frames=(2, 3, 4), frames=10)
+
+    monkeypatch.setattr(aligner, "_forward_emissions", fake_forward)
+    monkeypatch.setattr(aligner, "_empty_cuda_cache", lambda: cleared.append(1))
+    nodes, error = aligner.align_words_global(
+        words,
+        audio,
+        language="pt",
+        device="cuda",
+        bundle_loader=lambda _device: bundle,
+    )
+    assert error is None
+    assert len(nodes) == len(words)
+    assert len(forward_calls) >= 2
+    assert len(cleared) == len(forward_calls)
 
 
 def test_align_words_global_empty_and_missing_aligner(
@@ -14319,6 +16566,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import wave
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -14604,10 +16853,23 @@ def test_e2e_mcp_flow_and_cli(
     assert transcript_page["ok"] is True
     assert transcript_page["read_progress"]["complete"] is True
     assert transcript_page["clips"]
+    word_ids_by_text: dict[str, int] = {}
+    for clip in transcript_page["clips"]:
+        for word in clip.get("words", []):
+            assert isinstance(word.get("word_id"), int)
+            word_ids_by_text[str(word["word"])] = int(word["word_id"])
 
     located = mcp_server._locate_phrase_impl(str(work), "frase")
     assert located["ok"] is True
     assert located["count"] >= 1
+    located_match = located["matches"][0]
+    assert isinstance(located_match.get("word_id"), int)
+    assert located_match["word_id"] == word_ids_by_text["frase"]
+    assert located_match["word_ids"] == [word_ids_by_text["frase"]]
+    assert any(
+        word.get("word_id") == located_match["word_id"]
+        for word in located_match.get("words", [])
+    )
 
     planned = mcp_server.cut_plan.fn(
         str(work),
@@ -14675,8 +16937,30 @@ def test_e2e_mcp_flow_and_cli(
     cli_work = tmp_path / "cli_work"
     assert cli.main(["analyze", str(synthetic_video), str(cli_work)]) == 0
     capsys.readouterr()
-    assert cli.main(["transcript", str(cli_work), "--limit", "40"]) == 0
-    capsys.readouterr()
+    assert (
+        cli.main(["transcript", str(cli_work), "--limit", "40", "--compact"])
+        == 0
+    )
+    cli_transcript = json.loads(capsys.readouterr().out)
+    assert cli_transcript["compact"] is True
+    assert cli_transcript["read_progress"]["complete"] is True
+    assert cli_transcript["clips"]
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(cli_work),
+                "--dry-run",
+                "--discard-word-id",
+                "0",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    cli_discard_payload = json.loads(capsys.readouterr().out)
+    assert cli_discard_payload["ok"] is True
+    assert cli_discard_payload["dropped_word_ids"] == [0]
     assert (
         cli.main(
             [
@@ -14912,6 +17196,320 @@ def test_repetition_gate_blocks_export(
     )
     assert blocked["ok"] is False
     assert blocked["error_code"] == "repetition_gate_blocked"
+
+def test_cut_transcript_compact_returns_all_clips_and_marks_full_read(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+) -> None:
+    del fake_models
+    work = tmp_path / "compact_work"
+    analyzed = mcp_server._analyze_impl(str(synthetic_video), str(work))
+    assert analyzed["ok"] is True
+    compact = mcp_server.cut_transcript.fn(str(work), compact=True)
+    assert compact["ok"] is True
+    assert compact["compact"] is True
+    assert compact["next_offset"] is None
+    assert compact["read_progress"]["complete"] is True
+    assert compact["read_progress"]["read"] == compact["read_progress"]["total"]
+    assert compact["clips"]
+    assert len(compact["clips"]) == compact["total"]
+    for item in compact["clips"]:
+        assert set(item) <= {
+            "id",
+            "t0",
+            "t1",
+            "text",
+            "flags",
+            "rg",
+            "numbered_words",
+        }
+        assert {"id", "t0", "t1", "text", "flags", "rg"} <= set(item)
+        assert "words" not in item
+        assert "start_sec" not in item
+        if not item["flags"]:
+            assert "numbered_words" not in item
+    planned = mcp_server.cut_plan.fn(
+        str(work),
+        require_full_read=True,
+        inspect_long_gaps=False,
+    )
+    assert planned["ok"] is True
+
+    transcript_path = work / "transcript.json"
+    transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
+    transcript["clips"][0]["flags"] = ["RETAKE_CANDIDATE"]
+    transcript_path.write_text(
+        json.dumps(transcript, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    flagged = mcp_server.cut_transcript.fn(str(work), compact=True)
+    assert flagged["ok"] is True
+    assert flagged["clips"][0]["flags"] == ["RETAKE_CANDIDATE"]
+    assert flagged["clips"][0].get("numbered_words")
+
+
+def test_cut_plan_merge_mode_requires_add_params(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+) -> None:
+    del fake_models
+    work = tmp_path / "merge_error"
+    assert mcp_server._analyze_impl(str(synthetic_video), str(work))["ok"] is True
+    discard_error = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        discard_clip_ids=[0],
+    )
+    assert discard_error["ok"] is False
+    assert discard_error["error_code"] == "merge_mode_requires_add_params"
+    assert discard_error["fix_hint"]
+    trim_error = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        trim_clips=[
+            {
+                "clip_id": 0,
+                "trim_start_at_word_index": 0,
+                "expected_start_word": "abertura",
+            }
+        ],
+    )
+    assert trim_error["ok"] is False
+    assert trim_error["error_code"] == "merge_mode_requires_add_params"
+    word_error = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        discard_word_ids=[0],
+    )
+    assert word_error["ok"] is False
+    assert word_error["error_code"] == "merge_mode_requires_add_params"
+
+
+def test_cut_analyze_emits_vfr_warning_fresh_cached_and_sample_only(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del fake_models
+    real_ensure = mcp_server.ensure_analysis_assets
+
+    def vfr_ensure(
+        video_path: str | Path,
+        work_dir: str | Path,
+        *,
+        force: bool = False,
+    ) -> object:
+        assets = real_ensure(video_path, work_dir, force=force)
+        vfr_media = assets.media.model_copy(
+            update={
+                "is_vfr": True,
+                "r_frame_rate": "30/1",
+                "avg_frame_rate": "24/1",
+            }
+        )
+        (Path(work_dir) / "media.json").write_text(
+            vfr_media.model_dump_json(),
+            encoding="utf-8",
+        )
+        return replace(assets, media=vfr_media)
+
+    monkeypatch.setattr(mcp_server, "ensure_analysis_assets", vfr_ensure)
+    work = tmp_path / "vfr_work"
+    fresh = mcp_server._analyze_impl(str(synthetic_video), str(work))
+    assert fresh["ok"] is True
+    assert "VFR" in str(fresh["vfr_warning"])
+    cached = mcp_server._analyze_impl(str(synthetic_video), str(work))
+    assert cached["ok"] is True
+    assert cached["cached"] is True
+    assert "VFR" in str(cached["vfr_warning"])
+
+    sample_work = tmp_path / "vfr_sample"
+    sample = mcp_server._analyze_impl(
+        str(synthetic_video),
+        str(sample_work),
+        sample_only=True,
+    )
+    assert sample["ok"] is True
+    assert "VFR" in str(sample["vfr_warning"])
+
+
+def test_audio_only_analysis_and_export_hide_v1(
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+) -> None:
+    del fake_models
+    audio_path = tmp_path / "speech_only.wav"
+    sample_rate = 16000
+    duration = 4
+    samples = np.zeros(sample_rate * duration, dtype="<i2")
+    with wave.open(str(audio_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(samples.tobytes())
+    work = tmp_path / "audio_work"
+    analyzed = mcp_server._analyze_impl(str(audio_path), str(work))
+    assert analyzed["ok"] is True
+    manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["audio_only"] is True
+    compact = mcp_server.cut_transcript.fn(str(work), compact=True)
+    assert compact["ok"] is True
+    planned = mcp_server.cut_plan.fn(
+        str(work),
+        verify_audio=True,
+        inspect_long_gaps=False,
+    )
+    assert planned["ok"] is True
+    output = tmp_path / "audio_output"
+    exported = mcp_server._export_impl(
+        str(work),
+        str(output),
+        ["kdenlive"],
+        require_verify=True,
+    )
+    assert exported["ok"] is True
+    job = JobState.model_validate_json(
+        Path(exported["job_state_path"]).read_text(encoding="utf-8")
+    )
+    assert job.hide_v1 is True
+    assert Path(exported["kdenlive_final_path"]).is_file()
+    validate_kdenlive_file(Path(exported["kdenlive_final_path"]))
+
+def test_cut_plan_discard_word_ids_and_merge_add_remove_e2e(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+) -> None:
+    del fake_models
+    work = tmp_path / "discard_word_work"
+    assert mcp_server._analyze_impl(str(synthetic_video), str(work))["ok"] is True
+    compact = mcp_server.cut_transcript.fn(str(work), compact=True)
+    assert compact["ok"] is True
+    located = mcp_server.cut_locate_phrase.fn(str(work), "secreta")
+    assert located["ok"] is True
+    word_id = located["matches"][0]["word_id"]
+    assert isinstance(word_id, int)
+
+    planned = mcp_server.cut_plan.fn(
+        str(work),
+        discard_word_ids=[word_id],
+        inspect_long_gaps=False,
+    )
+    assert planned["ok"] is True
+    assert word_id in planned["dropped_word_ids"]
+    transcript = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    edited_words = [
+        word.word
+        for sentence in transcript.sentences
+        for word in sentence.words
+    ]
+    assert "secreta" not in edited_words
+
+    second_id = mcp_server.cut_locate_phrase.fn(
+        str(work), "unica"
+    )["matches"][0]["word_id"]
+    assert isinstance(second_id, int) and second_id != word_id
+    merged = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        add_discard_word_ids=[second_id],
+        inspect_long_gaps=False,
+    )
+    assert merged["ok"] is True
+    assert second_id in merged["dropped_word_ids"]
+    assert word_id in merged["dropped_word_ids"]
+    removed = mcp_server.cut_plan.fn(
+        str(work),
+        update_mode="merge",
+        remove_discard_word_ids=[second_id],
+        inspect_long_gaps=False,
+    )
+    assert removed["ok"] is True
+    assert second_id not in removed["dropped_word_ids"]
+    assert word_id in removed["dropped_word_ids"]
+
+
+def test_e2e_preserves_non_speech_audio_and_allows_discard(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del fake_models
+    base = _fake_transcribe(
+        np.zeros(16000, dtype=np.float32),
+        np.zeros(100, dtype=np.float64),
+    )
+
+    def transcribe_with_non_speech(*_args: object, **_kwargs: object) -> asr.AsrTranscriptionResult:
+        return asr.AsrTranscriptionResult(
+            words=list(base.words),
+            vad_probs_10ms=base.vad_probs_10ms,
+            non_speech_spans=[(48000, 60000, -18.0)],
+            language=base.language,
+            language_probability=base.language_probability,
+            duration_sec=base.duration_sec,
+            model_size=base.model_size,
+            device_used=base.device_used,
+            device_requested=base.device_requested,
+            compute_type=base.compute_type,
+            cuda_fallback_reason=None,
+            chunk_count=base.chunk_count,
+        )
+
+    monkeypatch.setattr(
+        mcp_server,
+        "transcribe_audio_batched",
+        transcribe_with_non_speech,
+    )
+    work = tmp_path / "non_speech_work"
+    analyzed = mcp_server._analyze_impl(str(synthetic_video), str(work))
+    assert analyzed["ok"] is True
+    assert analyzed["non_speech_clip_count"] >= 1
+    graph = models.WordGraph.model_validate_json(
+        (work / "word_graph.json").read_text(encoding="utf-8")
+    )
+    non_speech_clips = [
+        clip for clip in graph.clips if clip.kind == "non_speech_audio"
+    ]
+    assert non_speech_clips
+    non_speech_id = non_speech_clips[0].clip_id
+    assert mcp_server.cut_transcript.fn(str(work), compact=True)["ok"] is True
+    preserved = mcp_server.cut_plan.fn(
+        str(work),
+        inspect_long_gaps=False,
+    )
+    assert preserved["ok"] is True
+    non_speech_mid = 54000
+    assert any(
+        models.frame_to_sample(segment.source_in_frame, 30, 1)
+        <= non_speech_mid
+        <= models.frame_to_sample(segment.source_out_frame, 30, 1)
+        for segment in models.CutPlan.model_validate_json(
+            (work / "cut_plan.json").read_text(encoding="utf-8")
+        ).segments
+    )
+    discard = mcp_server.cut_plan.fn(
+        str(work),
+        discard_clip_ids=[non_speech_id],
+        inspect_long_gaps=False,
+    )
+    assert discard["ok"] is True
+    assert non_speech_id in discard["dropped_clip_ids"]
+    discarded_plan = models.CutPlan.model_validate_json(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    assert not any(
+        models.frame_to_sample(segment.source_in_frame, 30, 1)
+        <= non_speech_mid
+        <= models.frame_to_sample(segment.source_out_frame, 30, 1)
+        for segment in discarded_plan.segments
+    )
 ````
 
 ## File: tests/test_graph_planner.py
@@ -15320,6 +17918,81 @@ def test_graph_layer1_flags_hallucinations_fillers_stutter_and_retakes(
     assert all("RETAKE_CANDIDATE" not in word.flags for word in enumeration.words)
 
 
+def test_graph_forwards_vad_probs_to_acoustic_expansion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _media(tmp_path)
+    captured: dict[str, object] = {}
+
+    def spy(
+        words: list[models.WordNode],
+        rms_db: np.ndarray,
+        hf_db: np.ndarray,
+        **kwargs: object,
+    ) -> list[models.WordNode]:
+        del rms_db, hf_db
+        captured["vad"] = kwargs.get("vad_probs_10ms")
+        return list(words)
+
+    monkeypatch.setattr(graph_module, "expand_word_acoustic_bounds", spy)
+    vad = np.full(500, 0.1, dtype=np.float64)
+    built = graph_module.build_word_graph(
+        [_node(0, "alfa", 0, 4800)],
+        [],
+        np.full(500, -60.0, dtype=np.float64),
+        np.full(500, -80.0, dtype=np.float64),
+        vad_probs_10ms=vad,
+        media_samples=media.duration_samples,
+    )
+    assert captured["vad"] is vad
+    assert built.words[0].text == "alfa"
+
+
+def test_graph_detects_fuzzy_mid_sentence_retake_and_preserves_numbers(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -20.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    fuzzy_tokens = (
+        "quando o processamento fonetico termina agora "
+        "o processamentos fonetico comeca"
+    ).split()
+    fuzzy_words = [
+        _node(index, token, index * 4800, (index + 1) * 4800)
+        for index, token in enumerate(fuzzy_tokens)
+    ]
+    fuzzy = graph_module.build_word_graph(
+        fuzzy_words,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    assert any("RETAKE_CANDIDATE" in word.flags for word in fuzzy.words)
+    assert any("RETAKE_CANDIDATE" in clip.flags for clip in fuzzy.clips)
+
+    for text in (
+        "passo 1 hoje passo 2 amanha",
+        "primeira etapa agora segunda etapa depois",
+        "nao tem MP4 nao tem audio",
+    ):
+        words = [
+            _node(index, token, index * 4800, (index + 1) * 4800)
+            for index, token in enumerate(text.split())
+        ]
+        built = graph_module.build_word_graph(
+            words,
+            [],
+            rms,
+            hf,
+            media_samples=media.duration_samples,
+        )
+        assert all("RETAKE_CANDIDATE" not in word.flags for word in built.words)
+        assert all("RETAKE_CANDIDATE" not in clip.flags for clip in built.clips)
+
+
 def test_planner_word_and_sentence_spacing_and_no_jump_cut(
     tmp_path: Path,
 ) -> None:
@@ -15404,6 +18077,203 @@ def test_planner_zero_spacing_edge_keeps_valid_spans(tmp_path: Path) -> None:
             previous.audio_timeline_out_sample
             == following.audio_timeline_in_sample
         )
+
+
+def test_planner_round_quantization_and_phoneme_guard(tmp_path: Path) -> None:
+    plain_dir = tmp_path / "round"
+    plain_dir.mkdir()
+    _m1, _g1, plain_work = _single_word_graph(
+        plain_dir,
+        [("alfa", 1700, 2500)],
+        separate_clips=True,
+    )
+    plain = planner.build_cut_plan(plain_work, inspect_long_gaps=False)
+    plain_segment = plain.segments[0]
+    assert plain_segment.source_in_frame == 1
+    assert plain_segment.source_out_frame == 2
+
+    guard_dir = tmp_path / "guard"
+    guard_dir.mkdir()
+    _m2, _g2, guard_work = _single_word_graph(
+        guard_dir,
+        [("alfa", 1590, 1610)],
+        separate_clips=True,
+    )
+    guarded = planner.build_cut_plan(guard_work, inspect_long_gaps=False)
+    guarded_segment = guarded.segments[0]
+    # round() would place source_in at frame 1 (1600 > 1590) and source_out
+    # at frame 1 (1600 < 1610); the phoneme guard falls back to floor/ceil.
+    assert guarded_segment.source_in_frame == 0
+    assert guarded_segment.source_out_frame == 2
+    assert guarded_segment.audio_source_in_sample == 0
+    assert guarded_segment.force_fade_in is False
+    assert guarded_segment.force_fade_out is False
+
+
+def test_planner_force_fade_flags_follow_high_energy_and_clean_valleys(
+    tmp_path: Path,
+) -> None:
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    _m1, _g1, clean_work = _single_word_graph(
+        clean_dir,
+        [("alfa", 0, 48000), ("beta", 67200, 115200)],
+        separate_clips=True,
+        rms_value=-70.0,
+    )
+    clean_plan = planner.build_cut_plan(
+        clean_work,
+        word_gap_ms=30,
+        sentence_gap_ms=100,
+        min_cut_silence_ms=150,
+        inspect_long_gaps=False,
+    )
+    for segment in clean_plan.segments:
+        assert segment.force_fade_in is False
+        assert segment.force_fade_out is False
+
+    loud_dir = tmp_path / "loud"
+    loud_dir.mkdir()
+    _m2, _g2, loud_work = _single_word_graph(
+        loud_dir,
+        [("alfa", 0, 48000), ("beta", 67200, 115200)],
+        separate_clips=True,
+        rms_value=-20.0,
+    )
+    loud_plan = planner.build_cut_plan(
+        loud_work,
+        word_gap_ms=30,
+        sentence_gap_ms=100,
+        min_cut_silence_ms=150,
+        inspect_long_gaps=False,
+    )
+    assert len(loud_plan.segments) == 2
+    assert all(segment.force_fade_in is True for segment in loud_plan.segments)
+    assert all(segment.force_fade_out is True for segment in loud_plan.segments)
+
+
+def test_planner_preserves_non_speech_audio_and_allows_explicit_discard(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    words = [
+        _node(0, "alfa", 0, 48000, clip_id=0, index_in_clip=0),
+        _node(1, "beta", 96000, 144000, clip_id=1, index_in_clip=0),
+    ]
+    speech_clips = [
+        _clip(0, [words[0]]),
+        _clip(1, [words[1]]),
+    ]
+    non_speech = models.AtomicClip(
+        clip_id=5,
+        kind="non_speech_audio",
+        start_sample=67200,
+        end_sample=81600,
+        peak_db=-18.0,
+        flags=["NON_SPEECH_AUDIO"],
+    )
+    graph = models.WordGraph(
+        duration_samples=models.seconds_to_samples(media.duration_sec),
+        words=words,
+        clips=[speech_clips[0], non_speech, speech_clips[1]],
+    )
+    work = tmp_path / "work_non_speech"
+    work.mkdir()
+    (work / "media.json").write_text(media.model_dump_json(), encoding="utf-8")
+    (work / "word_graph.json").write_text(
+        graph.model_dump_json(),
+        encoding="utf-8",
+    )
+    bins = max(1, graph.duration_samples // 480)
+    np.save(work / "rms_10ms.npy", np.full(bins, -60.0))
+    np.save(work / "hf_rms_10ms.npy", np.full(bins, -80.0))
+
+    preserved = planner.build_cut_plan(work, inspect_long_gaps=False)
+    assert preserved.dropped_clip_ids == []
+    assert len(preserved.segments) == 3
+    non_speech_mid = models.seconds_to_samples(1.55)
+    assert any(
+        models.frame_to_sample(segment.source_in_frame, 30, 1)
+        <= non_speech_mid
+        <= models.frame_to_sample(segment.source_out_frame, 30, 1)
+        for segment in preserved.segments
+    )
+
+    discarded = planner.build_cut_plan(
+        work,
+        discard_clip_ids=[5],
+        inspect_long_gaps=False,
+    )
+    assert 5 in discarded.dropped_clip_ids
+    assert len(discarded.segments) == 2
+    assert any(
+        removed.source_in_sample <= 67200
+        and removed.source_out_sample >= 81600
+        for removed in discarded.removed_segments
+    )
+
+
+def test_planner_discard_word_ids_and_merge_add_remove(tmp_path: Path) -> None:
+    _media_info, _graph, work = _grouped_graph(
+        tmp_path,
+        [
+            [
+                ("um", 0, 9600),
+                ("dois", 14400, 24000),
+                ("tres", 28800, 38400),
+                ("quatro", 43200, 52800),
+            ]
+        ],
+    )
+    first = planner.build_cut_plan(
+        work,
+        discard_word_ids=[1],
+        inspect_long_gaps=False,
+    )
+    assert first.dropped_word_ids == [1]
+    transcript = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    words = [
+        word.word
+        for sentence in transcript.sentences
+        for word in sentence.words
+    ]
+    assert words == ["um", "tres", "quatro"]
+
+    merged = planner.build_cut_plan(
+        work,
+        update_mode="merge",
+        add_discard_word_ids=[2],
+        inspect_long_gaps=False,
+    )
+    assert merged.dropped_word_ids == [1, 2]
+    removed = planner.build_cut_plan(
+        work,
+        update_mode="merge",
+        remove_discard_word_ids=[1],
+        inspect_long_gaps=False,
+    )
+    assert removed.dropped_word_ids == [2]
+
+
+def test_planner_merges_overlapping_round_spans(tmp_path: Path) -> None:
+    _media_info, _graph, work = _single_word_graph(
+        tmp_path,
+        [("alfa", 0, 1590), ("beta", 1590, 3180)],
+        separate_clips=True,
+    )
+    plan = planner.build_cut_plan(
+        work,
+        word_gap_ms=0,
+        sentence_gap_ms=0,
+        min_cut_silence_ms=0,
+        inspect_long_gaps=False,
+    )
+    assert len(plan.segments) == 1
+    segment = plan.segments[0]
+    assert segment.source_out_frame > segment.source_in_frame
+    assert segment.audio_timeline_out_sample == plan.total_timeline_samples
 
 
 def test_planner_excise_wrong_word_middle_and_validate_errors(
@@ -15595,7 +18465,7 @@ def test_planner_coarticulation_snaps_and_sets_fade(
     )
     assert len(plan.segments) == 2
     assert plan.segments[0].fade_out_samples >= 480
-    assert plan.segments[0].audio_source_out_sample <= 48960
+    assert plan.segments[0].force_fade_out is True
 
 
 def test_planner_retake_auto_apply_and_enumeration_no_false_positive(
@@ -15767,7 +18637,7 @@ def test_planner_dry_run_and_errors(tmp_path: Path) -> None:
         "edited_transcript.json",
     ):
         assert not (work / name).exists()
-    with pytest.raises(planner.PlannerError, match="no kept words"):
+    with pytest.raises(planner.PlannerError, match="no kept units"):
         planner.build_cut_plan(
             work,
             discard_clip_ids=[0, 1],
@@ -15792,6 +18662,7 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15858,7 +18729,7 @@ def test_noise_floor_estimators_clamp_and_handle_silence() -> None:
 
 
 def test_expand_word_acoustic_bounds_preserves_weak_fricative_on_right_edge() -> None:
-    word = _word(4800, 9600)
+    word = _word(4800, 9600, text="dados")
     rms = np.full(50, -60.0, dtype=np.float64)
     hf = np.full(50, -75.0, dtype=np.float64)
     rms[10:20] = -20.0
@@ -15866,11 +18737,13 @@ def test_expand_word_acoustic_bounds_preserves_weak_fricative_on_right_edge() ->
     # above the fricative floor margin (+9 dB).
     rms[20:25] = -58.0
     hf[20:25] = -55.0
+    vad = np.full(50, 0.05, dtype=np.float64)
 
     expanded = acoustic.expand_word_acoustic_bounds(
         [word],
         rms,
         hf,
+        vad_probs_10ms=vad,
         noise_floor_db=-60.0,
         hf_noise_floor_db=-70.0,
         media_samples=48000,
@@ -15881,6 +18754,100 @@ def test_expand_word_acoustic_bounds_preserves_weak_fricative_on_right_edge() ->
     assert expanded[0].acoustic_start_sample == word.acoustic_start_sample
     assert expanded[0].acoustic_end_sample == word.acoustic_end_sample
     assert expanded[0] is not word
+
+
+def test_expand_word_acoustic_bounds_blocks_left_breath_and_never_uses_hf_left() -> None:
+    word = _word(4800, 9600, text="casa")
+    rms = np.full(60, -60.0, dtype=np.float64)
+    hf = np.full(60, -75.0, dtype=np.float64)
+    rms[10:20] = -20.0
+    # Left-side inspiration: broadband active + 4 kHz energy, but VAD low.
+    rms[5:10] = -30.0
+    hf[5:10] = -40.0
+    breath_vad = np.full(60, 0.05, dtype=np.float64)
+    breath_vad[10:20] = 0.95
+
+    expanded = acoustic.expand_word_acoustic_bounds(
+        [word],
+        rms,
+        hf,
+        vad_probs_10ms=breath_vad,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded[0].phonetic_start_sample == 4800
+
+    # Even with high VAD, left expansion must never follow hf_rms alone.
+    hf_only_rms = np.full(60, -60.0, dtype=np.float64)
+    hf_only_rms[10:20] = -20.0
+    high_vad = np.full(60, 0.95, dtype=np.float64)
+    expanded_hf_only = acoustic.expand_word_acoustic_bounds(
+        [word],
+        hf_only_rms,
+        hf,
+        vad_probs_10ms=high_vad,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded_hf_only[0].phonetic_start_sample == 4800
+
+    # Active broadband speech audio before the word may expand the left edge
+    # when VAD confirms speech.
+    voiced_rms = np.full(60, -60.0, dtype=np.float64)
+    voiced_rms[8:20] = -20.0
+    expanded_voiced = acoustic.expand_word_acoustic_bounds(
+        [word],
+        voiced_rms,
+        hf,
+        vad_probs_10ms=high_vad,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded_voiced[0].phonetic_start_sample == 8 * acoustic.BIN_SAMPLES_48K
+
+
+def test_expand_word_acoustic_bounds_non_fricative_word_ignores_hf_tail() -> None:
+    word = _word(4800, 9600, text="casa")
+    rms = np.full(50, -60.0, dtype=np.float64)
+    hf = np.full(50, -75.0, dtype=np.float64)
+    rms[10:20] = -20.0
+    rms[20:25] = -65.0
+    hf[20:25] = -55.0
+    vad = np.full(50, 0.05, dtype=np.float64)
+
+    expanded = acoustic.expand_word_acoustic_bounds(
+        [word],
+        rms,
+        hf,
+        vad_probs_10ms=vad,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded[0].phonetic_end_sample == 9600
+
+
+def test_expand_word_acoustic_bounds_zero_gap_preserves_acoustic_invariants() -> None:
+    first = _word(4800, 9600, word_id=0, text="dados")
+    second = _word(9600, 14400, word_id=1, index_in_clip=1, text="casa")
+    rms = np.full(80, -10.0, dtype=np.float64)
+    hf = np.full(80, -40.0, dtype=np.float64)
+
+    expanded = acoustic.expand_word_acoustic_bounds(
+        [first, second],
+        rms,
+        hf,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded[0].phonetic_end_sample == expanded[1].phonetic_start_sample == 9600
+    for word in expanded:
+        assert word.acoustic_start_sample < word.acoustic_end_sample
+    assert expanded[0].acoustic_end_sample <= expanded[1].acoustic_start_sample
 
 
 def test_expand_word_acoustic_bounds_respects_neighbor_and_limits() -> None:
@@ -15975,46 +18942,165 @@ def test_snap_coarticulation_cut_picks_lowest_energy_bin() -> None:
         )
 
 
+def test_measure_k_weighted_lufs_16k_reference_tone_and_highpass() -> None:
+    sample_rate = media.ANALYSIS_SAMPLE_RATE
+    timestamps = np.arange(sample_rate * 3, dtype=np.float64) / sample_rate
+    tone_1k = 0.1 * np.sqrt(2.0) * np.sin(
+        2.0 * np.pi * 1000.0 * timestamps
+    )
+    lufs_1k = media.measure_k_weighted_lufs_16k(tone_1k)
+    assert lufs_1k == pytest.approx(-20.7, abs=1.0)
+    assert np.isfinite(lufs_1k)
+
+    tone_30 = 0.1 * np.sqrt(2.0) * np.sin(
+        2.0 * np.pi * 30.0 * timestamps
+    )
+    lufs_30 = media.measure_k_weighted_lufs_16k(tone_30)
+    assert lufs_30 <= lufs_1k - 6.0
+    assert lufs_30 == pytest.approx(lufs_1k - 9.0, abs=2.0)
+
+    assert (
+        media.measure_k_weighted_lufs_16k(np.zeros(sample_rate * 2, dtype=np.float32))
+        == -70.0
+    )
+    short = media.measure_k_weighted_lufs_16k(tone_1k[:1600])
+    assert np.isfinite(short)
+    assert short > -70.0
+    with pytest.raises(ValueError):
+        media.measure_k_weighted_lufs_16k(np.zeros((2, 160)))
+
+
 def test_normalize_audio_linear_mem_silence_and_low_signal() -> None:
-    silent, input_db, gain_db, output_db = media.normalize_audio_linear_mem(
+    silent, input_lufs, gain_db, output_lufs = media.normalize_audio_linear_mem(
         np.zeros(1600, dtype=np.float32)
     )
     assert silent.dtype == np.float32
     assert np.all(silent == 0.0)
-    assert input_db == -80.0
+    assert np.all(np.isfinite(silent))
+    assert input_lufs == -70.0
     assert gain_db == 0.0
-    assert output_db == -80.0
-    assert all(np.isfinite([input_db, gain_db, output_db]))
+    assert output_lufs == -70.0
+    assert all(np.isfinite([input_lufs, gain_db, output_lufs]))
+
+    empty, empty_input, empty_gain, empty_output = (
+        media.normalize_audio_linear_mem(np.empty(0, dtype=np.float32))
+    )
+    assert empty.shape == (0,)
+    assert [empty_input, empty_gain, empty_output] == [-70.0, 0.0, -70.0]
 
     sample_rate = 16000
     timestamps = np.arange(sample_rate, dtype=np.float64) / sample_rate
     low = 0.01 * np.sin(2.0 * np.pi * 1000.0 * timestamps)
-    normalized, input_db, gain_db, output_db = media.normalize_audio_linear_mem(low)
+    normalized, input_lufs, gain_db, output_lufs = (
+        media.normalize_audio_linear_mem(low)
+    )
     assert normalized.dtype == np.float32
-    assert -44.0 < input_db < -42.5
+    assert -44.0 < input_lufs < -42.0
     assert gain_db == 20.0
-    assert output_db == pytest.approx(input_db + gain_db, abs=0.05)
+    assert output_lufs == pytest.approx(input_lufs + gain_db, abs=0.1)
     assert float(np.max(np.abs(normalized))) == pytest.approx(0.1, abs=0.002)
+
+    target_normalized, target_input, target_gain, target_output = (
+        media.normalize_audio_linear_mem(low, target_lufs=-30.0)
+    )
+    assert target_normalized.dtype == np.float32
+    assert target_gain == pytest.approx(-30.0 - target_input, abs=0.01)
+    assert target_output == pytest.approx(-30.0, abs=0.15)
 
 
 def test_normalize_audio_linear_mem_soft_limits_peaks_and_lower_clamp() -> None:
     impulses = np.zeros(160 * 100, dtype=np.float64)
     impulses[::160] = 0.2
-    normalized, input_db, gain_db, output_db = media.normalize_audio_linear_mem(impulses)
+    normalized, input_lufs, gain_db, output_lufs = (
+        media.normalize_audio_linear_mem(impulses)
+    )
     assert normalized.dtype == np.float32
-    assert gain_db == pytest.approx(-18.0 - input_db, abs=0.01)
+    assert gain_db == pytest.approx(
+        min(20.0, max(-12.0, -16.0 - input_lufs)),
+        abs=0.01,
+    )
     assert 17.0 < gain_db < 19.0
     assert float(np.max(np.abs(normalized))) <= 1.0
     assert float(np.max(np.abs(normalized))) > 0.85
-    assert all(np.isfinite([input_db, gain_db, output_db]))
+    assert all(np.isfinite([input_lufs, gain_db, output_lufs]))
 
-    loud = np.full(1600, 2.0, dtype=np.float64)
-    _normalized_loud, loud_input_db, loud_gain_db, loud_output_db = (
+    sample_rate = 16000
+    timestamps = np.arange(sample_rate * 3, dtype=np.float64) / sample_rate
+    loud = 2.0 * np.sin(2.0 * np.pi * 1000.0 * timestamps)
+    normalized_loud, loud_input_lufs, loud_gain_db, loud_output_lufs = (
         media.normalize_audio_linear_mem(loud)
     )
+    assert normalized_loud.dtype == np.float32
     assert loud_gain_db == -12.0
-    assert loud_input_db == pytest.approx(6.0206, abs=0.01)
-    assert loud_output_db == pytest.approx(loud_input_db + loud_gain_db, abs=0.01)
+    assert loud_input_lufs > 0.0
+    assert loud_output_lufs == pytest.approx(
+        loud_input_lufs + loud_gain_db,
+        abs=0.1,
+    )
+    assert all(
+        np.isfinite([loud_input_lufs, loud_gain_db, loud_output_lufs])
+    )
+
+
+def test_probe_media_detects_vfr_and_handles_zero_frame_rate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"media")
+    core_probe = SimpleNamespace(
+        path=str(source),
+        duration_sec=2.0,
+        width=640,
+        height=360,
+        fps_num=30,
+        fps_den=1,
+        sample_rate=48000,
+        channels=2,
+        total_frames=60,
+        has_audio=True,
+        bit_rate=1000,
+        video_stream_index=0,
+        audio_stream_index=1,
+        has_video=True,
+    )
+    rates = {"r": "30/1", "avg": "24/1"}
+
+    def fake_probe(_source: Path) -> SimpleNamespace:
+        return core_probe
+
+    def fake_extras(
+        _source: Path, _probe: object
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        return (
+            {
+                "r_frame_rate": rates["r"],
+                "avg_frame_rate": rates["avg"],
+                "start_time": "0.0",
+            },
+            {"start_time": "0.0"},
+        )
+
+    monkeypatch.setattr(media, "_core_probe_media", fake_probe)
+    monkeypatch.setattr(media, "_probe_stream_extras", fake_extras)
+
+    vfr = media.probe_media(source)
+    assert vfr.is_vfr is True
+    assert vfr.r_frame_rate == "30/1"
+    assert vfr.avg_frame_rate == "24/1"
+
+    rates.update(r="30000/1001", avg="30000/1001")
+    constant = media.probe_media(source)
+    assert constant.is_vfr is False
+    assert constant.r_frame_rate == "30000/1001"
+
+    rates.update(r="30/1", avg="0/0")
+    zero_rate = media.probe_media(source)
+    assert zero_rate.is_vfr is False
+
+    rates.update(r="30/1", avg="2997/100")
+    near_constant = media.probe_media(source)
+    assert near_constant.is_vfr is False
 
 
 def test_ensure_analysis_assets_cache_hit_miss_force_and_validation(
@@ -16064,7 +19150,7 @@ def test_ensure_analysis_assets_cache_hit_miss_force_and_validation(
     assert assets.cached is False
     assert len(probe_calls) == 1
     assert len(extract_calls) == 1
-    assert assets.norm_version == media.NORM_VERSION == "v6_mem_linear_16lufs"
+    assert assets.norm_version == media.NORM_VERSION == "v6_mem_kweighted_16lufs"
     assert assets.wav_path == work / "analysis_16k.wav"
     assert assets.rms_path == work / "rms_10ms.npy"
     assert assets.hf_rms_path == work / "hf_rms_10ms.npy"
@@ -16652,6 +19738,66 @@ def test_cut_plan_rejects_mismatched_edited_duration_and_join_rules() -> None:
         )
 
 
+def test_media_info_vfr_fields_default_and_explicit() -> None:
+    media = _media()
+    assert media.is_vfr is False
+    assert media.r_frame_rate == ""
+    assert media.avg_frame_rate == ""
+
+    vfr = models.MediaInfo.model_validate(
+        media.model_dump()
+        | {
+            "is_vfr": True,
+            "r_frame_rate": "30000/1001",
+            "avg_frame_rate": "2997/100",
+        }
+    )
+    assert vfr.is_vfr is True
+    assert vfr.r_frame_rate == "30000/1001"
+    assert vfr.avg_frame_rate == "2997/100"
+    with pytest.raises(ValidationError):
+        models.MediaInfo.model_validate(media.model_dump() | {"extra_vfr": True})
+
+
+def test_cut_segment_audio_trim_fields_default_and_negative_rejected() -> None:
+    segment = _segment(
+        "s1",
+        source_in_frame=0,
+        source_out_frame=30,
+        timeline_in_frame=0,
+        timeline_out_frame=30,
+    )
+    assert segment.audio_trim_in_ms == 0.0
+    assert segment.audio_trim_out_ms == 0.0
+
+    trimmed = models.CutSegment.model_validate(
+        segment.model_dump() | {"audio_trim_in_ms": 4.25, "audio_trim_out_ms": 6.5}
+    )
+    assert trimmed.audio_trim_in_ms == 4.25
+    assert trimmed.audio_trim_out_ms == 6.5
+    with pytest.raises(ValidationError):
+        models.CutSegment.model_validate(
+            segment.model_dump() | {"audio_trim_in_ms": -0.1}
+        )
+    with pytest.raises(ValidationError):
+        models.CutSegment.model_validate(
+            segment.model_dump() | {"audio_trim_out_ms": -0.1}
+        )
+
+
+@pytest.mark.parametrize("name", ["tight", "balanced", "relaxed"])
+def test_cut_plan_profile_alias_matches_spacing(name: models.Aggressiveness) -> None:
+    spacing = models.resolve_spacing(name)
+    plan = _plan([], total_timeline_samples=0, spacing=spacing)
+    profile = plan.profile
+    assert profile.min_silence_ms == spacing.min_cut_silence_ms
+    assert profile.max_pause_ms == spacing.word_gap_ms
+    assert profile.pad_before_ms >= 30
+    assert profile.pad_after_ms >= 50
+    assert profile.crossfade_ms == spacing.crossfade_ms
+    assert "profile" not in plan.model_dump()
+
+
 def test_shared_fixtures_build_valid_objects(
     synthetic_media: models.MediaInfo,
     make_word_graph: Callable[..., models.WordGraph],
@@ -16663,12 +19809,47 @@ def test_shared_fixtures_build_valid_objects(
     assert graph.duration_samples == models.SAMPLE_RATE
     wav_path = make_wav_16k(seconds=0.1)
     assert wav_path.is_file()
+
+def test_cut_segment_force_fade_fields_default_and_explicit() -> None:
+    segment = _segment(
+        "s1",
+        source_in_frame=0,
+        source_out_frame=30,
+        timeline_in_frame=0,
+        timeline_out_frame=30,
+    )
+    assert segment.force_fade_in is False
+    assert segment.force_fade_out is False
+
+    flagged = models.CutSegment.model_validate(
+        segment.model_dump()
+        | {"force_fade_in": True, "force_fade_out": True}
+    )
+    assert flagged.force_fade_in is True
+    assert flagged.force_fade_out is True
+    assert flagged.model_dump()["force_fade_in"] is True
+    assert flagged.model_dump()["force_fade_out"] is True
+
+
+def test_cut_plan_dropped_word_ids_default_and_explicit() -> None:
+    plan = _two_segment_plan()
+    assert plan.dropped_word_ids == []
+    explicit = models.CutPlan.model_validate(
+        plan.model_dump() | {"dropped_word_ids": [2, 5, 9]}
+    )
+    assert explicit.dropped_word_ids == [2, 5, 9]
+    assert explicit.segments == plan.segments
+    with pytest.raises(ValidationError):
+        models.CutPlan.model_validate(
+            plan.model_dump() | {"dropped_word_ids": [1], "unknown": True}
+        )
 ````
 
 ## File: tests/test_verify_nle.py
 ````python
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16719,6 +19900,8 @@ def _segment(
     fade_in_samples: int = 0,
     fade_out_samples: int = 0,
     applied_join_in: str = "hard",
+    force_fade_in: bool = False,
+    force_fade_out: bool = False,
 ) -> models.CutSegment:
     def _f(frame: int) -> int:
         return models.frame_to_sample(frame, fps_num, fps_den)
@@ -16742,6 +19925,8 @@ def _segment(
         first_word_start_sample=source_in,
         last_word_end_sample=source_out,
         applied_join_in=applied_join_in,  # type: ignore[arg-type]
+        force_fade_in=force_fade_in,
+        force_fade_out=force_fade_out,
     )
 
 
@@ -16757,6 +19942,7 @@ def _make_plan(
     spacing: models.SpacingConfig | None = None,
     join_offset_samples: int = 0,
     fades: tuple[int, int] = (0, 0),
+    force_fades: dict[int, tuple[bool, bool]] | None = None,
 ) -> models.CutPlan:
     media = _media(tmp_path, total_frames=total_frames)
     fps_num = media.fps_num
@@ -16783,6 +19969,7 @@ def _make_plan(
             segments_prev.audio_source_out_sample += join_offset_samples
             segments_prev.audio_timeline_out_sample += join_offset_samples
         fade_in, fade_out = fades if index == 0 else (0, fades[1])
+        force_in, force_out = (force_fades or {}).get(index, (False, False))
         segments.append(
             _segment(
                 f"s{index + 1}",
@@ -16797,6 +19984,8 @@ def _make_plan(
                 fade_in_samples=fade_in,
                 fade_out_samples=fade_out,
                 applied_join_in=join,
+                force_fade_in=force_in,
+                force_fade_out=force_out,
             )
         )
     total_samples = models.frame_to_sample(
@@ -16878,6 +20067,20 @@ def test_compute_plan_signature_depends_on_version_and_segment_fields(
     changed_segment = plan.segments[0].model_copy(update={"fade_in_samples": 12})
     changed = plan.model_copy(update={"segments": [changed_segment, plan.segments[1]]})
     assert verify.compute_plan_signature(changed) != signature
+    forced_segment = plan.segments[0].model_copy(
+        update={"force_fade_out": True}
+    )
+    forced = plan.model_copy(
+        update={"segments": [forced_segment, plan.segments[1]]}
+    )
+    assert verify.compute_plan_signature(forced) != signature
+    faded_segment = plan.segments[0].model_copy(
+        update={"fade_out_samples": 960}
+    )
+    faded = plan.model_copy(
+        update={"segments": [faded_segment, plan.segments[1]]}
+    )
+    assert verify.compute_plan_signature(faded) != signature
     versioned = plan.model_copy(update={"version": "6.0"})
     assert verify.compute_plan_signature(versioned) == signature
     other_version = plan.model_copy(update={"version": "7.0"})
@@ -16945,6 +20148,23 @@ def test_render_edited_audio_16k_returns_seam_map_and_linear_fades(
     assert seam["right_clip_id"] == "s2"
     assert seam["risky"] is True
     assert rendered[verify.VERIFY_SAMPLE_RATE * 10 - 1] == pytest.approx(0.0, abs=0.02)
+
+
+def test_render_edited_audio_16k_marks_forced_edge_seam_risky(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 300), (600, 900)],
+        force_fades={0: (False, True)},
+    )
+    sample_rate = verify.VERIFY_SAMPLE_RATE
+    audio = np.ones(sample_rate * 30, dtype=np.float32)
+    rendered, seams = verify.render_edited_audio_16k(plan, audio)
+    assert rendered.size == sample_rate * 20
+    assert len(seams) == 1
+    assert seams[0]["seam_edit_sec"] == pytest.approx(10.0, abs=0.001)
+    assert seams[0]["risky"] is True
 
 
 def test_run_read_only_verify_surgical_windows_cache_and_force(
@@ -17029,10 +20249,17 @@ def test_run_read_only_verify_surgical_windows_cache_and_force(
 
 def test_run_read_only_verify_no_risky_seams_skips_asr(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan = _make_plan(tmp_path, [(0, 300), (600, 900)])
     graph = _empty_graph(plan)
     audio = np.zeros(verify.VERIFY_SAMPLE_RATE * 30, dtype=np.float32)
+    unloaded: list[str] = []
+    monkeypatch.setattr(
+        verify.asr,
+        "unload_asr_models",
+        lambda: unloaded.append("unloaded"),
+    )
 
     def factory(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("ASR must not run when no seam is risky")
@@ -17046,8 +20273,35 @@ def test_run_read_only_verify_no_risky_seams_skips_asr(
     )
     assert summary.heard_repetitions_count == 0
     assert summary.incremental_chunks_transcribed == 0
+    assert unloaded == ["unloaded"]
     assert (tmp_path / "verify_report.json").is_file()
     assert (tmp_path / "verify_script.md").is_file()
+
+
+def test_run_read_only_verify_selects_forced_fade_seam_window(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 300), (600, 900)],
+        force_fades={0: (False, True)},
+    )
+    graph = _empty_graph(plan)
+    audio = np.zeros(verify.VERIFY_SAMPLE_RATE * 30, dtype=np.float32)
+    model = _FakeVerifyModel()
+    summary = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        tmp_path,
+        model_factory=lambda _size, *, device, compute_type: model,
+    )
+    assert summary.incremental_chunks_transcribed == 1
+    assert len(model.calls) == 1
+    assert model.calls[0].size == pytest.approx(
+        3.0 * verify.VERIFY_SAMPLE_RATE,
+        abs=1,
+    )
 
 
 def test_run_read_only_verify_merges_nearby_windows_and_full_verify(
@@ -17084,6 +20338,140 @@ def test_run_read_only_verify_merges_nearby_windows_and_full_verify(
     )
     assert len(full_model.calls) == 1
     assert full_model.calls[0].size == int(6.0 * verify.VERIFY_SAMPLE_RATE)
+
+
+def test_run_read_only_verify_marks_only_trimmed_seam_window(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 60), (120, 180), (240, 300)],
+        total_frames=900,
+        applied_trims=[
+            models.ClipTrim(clip_id=0, trim_start_at_word_index=1)
+        ],
+    )
+    dropped = models.WordNode(
+        word_id=1,
+        clip_id=1,
+        index_in_clip=1,
+        text="excised",
+        norm_text="excised",
+        phonetic_start_sample=336000,
+        phonetic_end_sample=345600,
+        acoustic_start_sample=336000,
+        acoustic_end_sample=345600,
+        dropped=True,
+        drop_reason="trim",
+    )
+    graph = models.WordGraph(
+        duration_samples=plan.media.duration_samples,
+        words=[dropped],
+        clips=[],
+    )
+    audio = np.zeros(verify.VERIFY_SAMPLE_RATE * 20, dtype=np.float32)
+    model = _FakeVerifyModel()
+    summary = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        tmp_path,
+        model_factory=lambda _size, *, device, compute_type: model,
+    )
+    assert summary.incremental_chunks_transcribed == 1
+    assert len(model.calls) == 1
+    assert model.calls[0].size == pytest.approx(3.0 * verify.VERIFY_SAMPLE_RATE, abs=1)
+
+
+def test_run_read_only_verify_full_verify_splits_25s_chunks(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(tmp_path, [(0, 1800)], total_frames=1800)
+    graph = _empty_graph(plan)
+    audio = np.zeros(verify.VERIFY_SAMPLE_RATE * 60, dtype=np.float32)
+    model = _FakeVerifyModel()
+    summary = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        tmp_path,
+        full_verify=True,
+        model_factory=lambda _size, *, device, compute_type: model,
+    )
+    sample_rate = verify.VERIFY_SAMPLE_RATE
+    assert [call.size for call in model.calls] == [
+        25 * sample_rate,
+        25 * sample_rate,
+        10 * sample_rate,
+    ]
+    assert summary.incremental_chunks_transcribed == 3
+
+
+def test_nle_selective_fades_apply_only_force_flags_and_xml_is_clean(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 300), (600, 900)],
+        fades=(480, 480),
+        force_fades={0: (True, True)},
+    )
+    spec = nle.build_kdenlive_spec(plan)
+    audio_track = next(track for track in spec.tracks if track.kind == "audio")
+    assert [clip.fade_in_frames for clip in audio_track.clips] == [1, 0]
+    assert [clip.fade_out_frames for clip in audio_track.clips] == [1, 0]
+    output = tmp_path / "selective.kdenlive"
+    nle.write_kdenlive(plan, output)
+    validation = nle.validate_nle_file(output, expected_clips=2)
+    assert validation.ok is True
+    root = ET.parse(output).getroot()
+    entries = nle._kdenlive_track_entries(root, audio=True)
+    assert len(entries) == 2
+    for entry in entries:
+        for filter_element in entry.findall("filter"):
+            kdenlive_id = filter_element.find("property[@name='kdenlive_id']")
+            assert kdenlive_id is None or kdenlive_id.text != "volume"
+    timeline = nle.build_base_timeline(plan)
+    BaseTimeline.model_validate(timeline.model_dump())
+
+
+def test_nle_selective_fades_clamp_short_clips(tmp_path: Path) -> None:
+    one_frame_dir = tmp_path / "one_frame"
+    one_frame_dir.mkdir()
+    one_frame = _make_plan(
+        one_frame_dir,
+        [(0, 1)],
+        total_frames=30,
+        fades=(48000, 48000),
+        force_fades={0: (True, True)},
+    )
+    one_spec = nle.build_kdenlive_spec(one_frame)
+    one_audio = next(track for track in one_spec.tracks if track.kind == "audio")
+    assert one_audio.clips[0].fade_in_frames == 0
+    assert one_audio.clips[0].fade_out_frames == 0
+    one_output = one_frame_dir / "one.kdenlive"
+    nle.write_kdenlive(one_frame, one_output)
+    nle.validate_nle_file(one_output, expected_clips=1)
+
+    two_frames_dir = tmp_path / "two_frames"
+    two_frames_dir.mkdir()
+    two_frames = _make_plan(
+        two_frames_dir,
+        [(0, 2)],
+        total_frames=30,
+        fades=(48000, 48000),
+        force_fades={0: (True, True)},
+    )
+    two_spec = nle.build_kdenlive_spec(two_frames)
+    two_audio = next(track for track in two_spec.tracks if track.kind == "audio")
+    clip = two_audio.clips[0]
+    assert clip.fade_in_frames + clip.fade_out_frames <= max(
+        0,
+        clip.duration_frames - 1,
+    )
+    two_output = two_frames_dir / "two.kdenlive"
+    nle.write_kdenlive(two_frames, two_output)
+    nle.validate_nle_file(two_output, expected_clips=1)
 
 
 def test_nle_export_validation_hard_j_cut_and_l_cut(tmp_path: Path) -> None:
@@ -17298,10 +20686,10 @@ ele.
 0. `cut_health(work_dir)`: confira FFmpeg, ffprobe, NVENC, disco, `vad_ok`, `code_mtime`, `aligner.ok`, `aligner.probe.ok`, `aligner.probe.device_used` e `forward_ok`; se `ok: false` ou `aligner.probe.ok: false`, pare e mostre `error_code`/`aligner.probe.error`.
 1. `cut_analyze(video_path, work_dir, language, model_size="large-v3", glossary=[...], topic="...")`:
    pipeline v6.0.0 em 1 passada — 1 extração FFmpeg + normalização em memória, Silero VAD + Whisper batched, `unload_asr_models()`, alinhador global MMS-300M, `unload_aligner_models()`, `WordGraph`. `work_dir=""` resolve para `_vf_cache/` do vídeo; se `reused_from_shared_cache=true`, não repita o ASR. `force=True` só se o vídeo mudar. Leia `clip_count`, `speech_clip_count`, `non_speech_clip_count`, `editorial_counts`.
-2. `cut_transcript(work_dir, offset=0, limit=40, overlap=5, include_words=False)`.
-   Leia 100% (`start_sec`/`end_sec`) até `next_offset == null` e `read_progress.complete == true`. Flags: `HALLUCINATION`, `EMPTY_ASR_CHECK`, `INTERNAL_RESTART`, `FILLER`, `ABORTED`, `RETAKE_CANDIDATE`, `INTERNAL_STUTTER`, `NON_SPEECH_AUDIO`. Clipes flagados trazem `numbered_words`.
+2. `cut_transcript(work_dir, offset=0, limit=40, overlap=5, include_words=False, compact=False)`.
+   Leia 100% (`start_sec`/`end_sec`) até `next_offset == null` e `read_progress.complete == true`. Use `compact=True` para leitura compacta completa em uma única chamada; `include_words=True` expõe `word_id` por palavra. Flags: `HALLUCINATION`, `EMPTY_ASR_CHECK`, `INTERNAL_RESTART`, `FILLER`, `ABORTED`, `RETAKE_CANDIDATE`, `INTERNAL_STUTTER`, `NON_SPEECH_AUDIO`. Clipes flagados trazem `numbered_words`.
 3. `cut_plan(work_dir, ...)`:
-   use os parâmetros simples de espaçamento (`word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`) ou overrides legados (`max_pause_ms`, `min_silence_ms`, `pad_before_ms`, `pad_after_ms`); `dry_run=True` primeiro. Confira `profile_used`, `residual_repetitions`, `destructive_drop_warnings`, `broken_continuity_warnings`, `long_silent_gaps`, `risky_cuts_count`, `aligned_clip_ids` e `aligner_error`. Se `aligner_error` não for nulo, **pare** e reporte o texto exato. Use `auto_apply_safe_actions=True` e, para refinar, `update_mode="merge"` com `add_discard_clip_ids`, `confirm_keep_clip_ids`, `add_trim_clips` e `excise_ranges`.
+   use os parâmetros simples de espaçamento (`word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`) ou overrides legados (`max_pause_ms`, `min_silence_ms`, `pad_before_ms`, `pad_after_ms`); `dry_run=True` primeiro. Para remover palavras específicas use `discard_word_ids` com o `word_id` de `cut_transcript(..., include_words=True)`/`cut_locate_phrase`; em `update_mode="merge"` use `add_discard_word_ids`/`remove_discard_word_ids`. Confira `profile_used`, `residual_repetitions`, `destructive_drop_warnings`, `broken_continuity_warnings`, `long_silent_gaps`, `risky_cuts_count`, `aligned_clip_ids` e `aligner_error`. Se `aligner_error` não for nulo, **pare** e reporte o texto exato. Use `auto_apply_safe_actions=True` e, para refinar, `update_mode="merge"` com `add_discard_clip_ids`, `confirm_keep_clip_ids`, `add_trim_clips` e `excise_ranges`.
    Se `destructive_drop_warnings` apontar conteúdo único/data, **aparar ou restaurar**; só use `confirm_drop_clip_ids` para retake 100% coberto. Gaps `long_silent_gaps`: cortar automaticamente. Repita até `repetition_gate_passed == true` e sem avisos pendentes.
 4. Leia `dropped_clips_diff.md`, `review_flags` e `review_script.md` (`[EDIT` | SRC], `C{id}`): `## Cortes Arriscados` e demais seções.
 5. Segunda passada: rode `cut_plan(..., update_mode="merge", verify_audio=True, dry_run=False)` (ou `full_verify=True` para auditar a timeline inteira). O micro-verify roda auditoria acústica em 100% da timeline e Whisper apenas em janelas de 3 s ao redor de emendas de risco, com cache por `plan_signature`. Leia 100% de `verify_script.md` (`## Problemas Ouvidos no Áudio Editado`, `## Emendas para Conferência`). Para cada `pending_heard_repetitions`, use `numbered_words` + `trim_clips`/`excise_ranges`/`discard_clip_ids`; se o trecho não estiver em `clip.words`, aplique `discard_range_suggestion` em `discard_ranges`. **Proibido** usar `confirm_verify_clip_ids` em autocorreção/troca de palavra (`autocorrection: true`); só em ênfase retórica idêntica, e liste no relatório final. Repita até `verify_passed == true`.
@@ -17312,10 +20700,10 @@ ele.
 - Nunca exporte com `repetition_gate_passed == false` ou `verify_passed != true`.
 - `cut_plan.json` é a fonte da verdade; use caminhos absolutos. Áudio puro vira canvas `.mkv` preto; `text_corrections` no `cut_export` corrige transcript+roteiro sem re-rodar ASR.
 - `confirm_drop_clip_ids` só para retake 100% coberto; `confirm_verify_clip_ids` só para ênfase retórica idêntica, sempre listando no relatório final.
-- `dry_run=True` não persiste estado; use `update_mode="merge"` com `add_*` para preservar descartes/trims anteriores. Renders concorrentes no `cut_export` são isolados por `work_dir`.
+- `dry_run=True` não persiste estado; use `update_mode="merge"` com `add_*` para preservar descartes/trims anteriores (`add_discard_word_ids`/`remove_discard_word_ids` para palavras). Renders concorrentes no `cut_export` são isolados por `work_dir`.
 - Se `ok: false`, leia `error_code` e `fix_hint`; não apague arquivos.
 - Ao terminar, mostre `profile_used`, flags, gate, `applied_trims`, `long_silent_gaps`, `verify_summary`, avisos e saídas.
-- Erros de trim retornam `error_code` semântico com `fix_hint` (`trim_bounds_conflict`, `trim_word_mismatch`, `trim_index_out_of_range`, `overlapping_excisions`). O extra `align` precisa de `torch` + `torchaudio` (`MMS_FA`); rode `uv sync --extra align` se `aligner.ok` for falso.
+- Erros de trim retornam `error_code` semântico com `fix_hint` (`trim_bounds_conflict`, `trim_word_mismatch`, `trim_index_out_of_range`, `overlapping_excisions`). O extra `align` precisa de `torch` + `torchaudio` (`MMS_FA`, CUDA `cu128` com fallback CPU) + `transformers`; rode `uv sync --extra align` se `aligner.ok` for falso. Golden smoke real: `uv run pytest -m real_media -s` (opcional `VF_CUT_GOLDEN_VIDEO=<caminho.mp4>`).
 ````
 
 ## File: instalar_vf_cut.bat
@@ -17323,9 +20711,18 @@ ele.
 @echo off
 setlocal
 chcp 65001 >nul
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 echo vf-cut v6.0.0 - instalador (vf-cut.bat install)
-call "%~dp0vf-cut.bat" install %*
-exit /b %errorlevel%
+call "%ROOT%\vf-cut.bat" install %*
+if errorlevel 1 exit /b %errorlevel%
+echo [install] Verificando torchaudio CUDA e torchaudio.pipelines.MMS_FA...
+uv run --project "%ROOT%" --extra align python -m vf_cut.setup_local --check-align
+if errorlevel 1 (
+    echo ERRO: torchaudio CUDA/MMS_FA ausente ou com indice PyTorch divergente. Rode uv sync --project "%ROOT%" --extra align.
+    exit /b 1
+)
+exit /b 0
 ````
 
 ## File: preparar_pasta_vf_cut.bat
@@ -17393,6 +20790,7 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
 vf-core = { path = "vendor/vf-core", editable = true }
 
 [tool.hatch.build.targets.wheel]
@@ -17406,6 +20804,7 @@ testpaths = ["tests"]
 addopts = "-q"
 markers = [
     "integration: tests that download models or run long FFmpeg jobs",
+    "real_media: golden smoke tests against real speech media and models",
 ]
 
 [tool.ruff]
@@ -17425,10 +20824,11 @@ known-first-party = ["vf_cut"]
 # vf-cut v6.0.0
 
 Motor standalone de decupagem **Word-Atomic** para vídeos falados. O áudio é
-extraído uma única vez em 16 kHz e normalizado em memória; o Whisper batched
-transcreve macro-chunks do VAD Silero; o alinhador global **MMS-300M**
+extraído uma única vez em 16 kHz e normalizado em memória por loudness
+K-weighted (ITU-R BS.1770-4, alvo `-16 LUFS`); o Whisper batched transcreve
+macro-chunks do VAD Silero com overlap seguro; o alinhador global **MMS-300M**
 (`torchaudio.pipelines.MMS_FA`) alinha 100% das palavras; o planejador aplica
-espaçamento por palavra/frase, trims por palavra e gates editoriais; a
+espaçamento por palavra/frase, descarte/trims por palavra e gates editoriais; a
 verificação cirúrgica audita a timeline editada e o exportador gera Kdenlive
 (default) e, opt-in, MP4 `preview`/`final` via melt.
 
@@ -17474,18 +20874,21 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
 ## Arquitetura Word-Atomic v6.0.0
 
 1. **Mídia single-pass** (`media.py`): uma única extração FFmpeg 16 kHz PCM16,
-   normalização linear em memória (ganho `[-12, +20] dB`, soft-clip `tanh`
-   acima de `0.85`, alvo `-18 dBFS` ativo), envelopes `rms_10ms.npy` e
+   medição/normalização linear em memória por loudness K-weighted ITU-R
+   BS.1770-4 (alvo `-16 LUFS`, ganho constante limitado a `[-12, +20] dB`,
+   soft-clip `tanh` acima de `0.85`), envelopes `rms_10ms.npy` e
    `hf_rms_10ms.npy`, cache validado por `NORM_VERSION`
-   (`v6_mem_linear_16lufs`).
+   (`v6_mem_kweighted_16lufs`).
 2. **Acústica vetorizada** (`acoustic.py`): RMS e fricativas `2,5–7,5 kHz` em
    passada única, pisos de ruído, vale acústico, `expand_word_acoustic_bounds`
    (protege `/s, z, f, ʃ/` sem invadir vizinhos) e
    `snap_coarticulation_cut`.
 3. **ASR batched** (`asr.py`): Silero VAD 10 ms, macro-chunks de até 28 s
-   quebrando em silêncios >= 1,2 s, `BatchedInferencePipeline` em GPU,
-   fallback explícito CUDA → CPU `int8`, filtro de alucinação por compressão
-   (> 2,4) e taxa impossível (> 8,5 wps com >= 5 tokens).
+   quebrando em silêncios >= 1,2 s ou pausas de respiração >= 120 ms; trecho
+   contínuo sem respiro usa overlap seguro de `0,50 s` com deduplicação de
+   palavras por contexto; `BatchedInferencePipeline` em GPU, fallback explícito
+   CUDA → CPU `int8`, filtro de alucinação por compressão (> 2,4) e taxa
+   impossível (> 8,5 wps com >= 5 tokens).
 4. **Alinhador global MMS-300M** (`aligner.py`): janelas de até 60 s, tokens
    ASCII compatíveis com `MMS_FA`, normalização de números PT/EN/IT, Viterbi
    forçado, fallback `whisper_fallback` por baixa confiança/token vazio/desvio
@@ -17499,8 +20902,11 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
 6. **Planejador Word-Atomic** (`planner.py`): espaçamento simples por
    `word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms` e
    `crossfade_ms` (presets `tight`/`balanced`/`relaxed` + overrides legados);
-   remoção/aparamento por palavra (`trim_clips`/`excise_ranges`), micro-slip
-   sub-frame com lip-sync e continuidade exata, `RemovedSegment`,
+   descarte por palavra (`discard_word_ids`, `add_discard_word_ids`,
+   `remove_discard_word_ids`), remoção/aparamento por palavra
+   (`trim_clips`/`excise_ranges`), quantização por frame mais próximo com
+   guarda de fonema, fades seletivos (`force_fade_in`/`force_fade_out`),
+   micro-slip sub-frame com lip-sync e continuidade exata, `RemovedSegment`,
    `LongSilentGap` >= 30 s, gates de repetição/destreza/continuidade e
    `auto_apply_safe_actions` (até 3 passadas com rollback).
 7. **Relatórios `vf_core`** (`reports.py`): `EditedTranscript` editado e de
@@ -17509,8 +20915,9 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
    `edited_transcript.json`.
 8. **Micro-verify cirúrgico** (`verify.py`): auditoria acústica determinística
    em 100% da timeline editada, detecção de silêncios mortos em duas bandas,
-   ASR apenas em janelas de 3 s ao redor de emendas de risco (ou timeline
-   completa com `full_verify=True`), cache por `plan_signature`, gravação de
+   ASR apenas em janelas de 3 s ao redor de emendas de risco (fades forçados,
+   trims, descarte de palavras, retakes ou `risky_cuts`; ou timeline completa
+   com `full_verify=True`), cache por `plan_signature`, gravação de
    `verify_report.json` + `verify_script.md` e descarregamento de VRAM.
 9. **Exportação** (`nle.py` + `vf_core.melt`): Kdenlive (default) e
    `preview`/`final` MP4 opt-in renderizando o `.kdenlive` via melt
@@ -17524,11 +20931,11 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
 | --- | --- |
 | `cut_health` | FFmpeg, ffprobe, NVENC, disco, Silero VAD (`compute_vad_probs_10ms`), `code_mtime` e probe real do MMS-300M (`aligner.probe.ok`/`device_used`). |
 | `cut_analyze` | Pipeline v6.0.0 completo em 1 passada: assets, Whisper batched, MMS-300M, `WordGraph` e relatórios; aceita `sample_only`. |
-| `cut_transcript` | Lista clipes com `start_sec`/`end_sec`, flags, palavras e `read_progress`. |
-| `cut_plan` | Espaçamento por palavra/frase (`word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`), trims/excisões, gates, `auto_apply_safe_actions`, `verify_audio` e `full_verify`. |
+| `cut_transcript` | Lista clipes com `start_sec`/`end_sec`, flags, palavras (com `word_id` em `include_words=True`) e `read_progress`; `compact=True` devolve todos os clipes em leitura compacta numa única chamada. |
+| `cut_plan` | Espaçamento por palavra/frase (`word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`), descarte por palavra (`discard_word_ids`, `add_discard_word_ids`, `remove_discard_word_ids`), trims/excisões, gates, `auto_apply_safe_actions`, `verify_audio` e `full_verify`. |
 | `cut_export` | Kdenlive (default) e MP4 `preview`/`final` opt-in via melt; `require_verify=True` bloqueia gates pendentes; aceita `text_corrections`. |
 | `cut_reuse_or_status` | Reusa a base verificada do `_vf_cache/` ou diagnostica cache miss sem rodar Whisper. |
-| `cut_locate_phrase` | Localiza palavra/frase no transcript pré-corte com `clip_id`, índices e `numbered_words`. |
+| `cut_locate_phrase` | Localiza palavra/frase no transcript pré-corte com `clip_id`, `word_id`/`word_ids`, índices e `numbered_words`. |
 
 O playbook operacional está em `AGENTS.md`.
 
@@ -17540,11 +20947,14 @@ vf-cut analyze video.mp4 ./work --language pt --model-size large-v3
 vf-cut analyze video.mp4 ./work --sample-only
 vf-cut analyze video.mp4 ./work --glossary "OpenCode" --glossary "FastAPI"
 vf-cut transcript ./work --limit 40 --include-words
+vf-cut transcript ./work --compact
 vf-cut plan ./work --dry-run
 vf-cut plan ./work --word-gap-ms 40 --sentence-gap-ms 110 --min-cut-silence-ms 160
+vf-cut plan ./work --discard-word-id 12
 vf-cut plan ./work --verify-audio
 vf-cut plan ./work --full-verify --verify-audio
 vf-cut plan ./work --update-mode merge --add-discard-clip-id 7
+vf-cut plan ./work --update-mode merge --add-discard-word-id 12
 vf-cut export ./work --output-dir ./exports
 ```
 
@@ -17554,18 +20964,26 @@ vf-cut export ./work --output-dir ./exports
 uv sync --extra align
 uv run vf-cut health
 uv run ruff check src tests
-uv run pytest -q
+uv run pytest -m "not real_media" -q
+uv run pytest -m real_media -s
 uv run vf-cut --version
 uv run vf-cut-mcp --check
 ```
 
-O extra `align` usa PyTorch + `torchaudio` (`MMS_FA`) e `transformers`; não
-requer `pyctcdecode` nem `kenlm`. Há fallback CPU, mas CUDA é recomendado para
-o alinhamento MMS-300M. O backend opcional `crisper_whisper` usa:
+O extra `align` usa PyTorch CUDA (`cu128`) + `torchaudio` (`MMS_FA`) e
+`transformers`; não requer `pyctcdecode` nem `kenlm`. Há fallback CPU, mas CUDA
+é recomendado para o alinhamento MMS-300M. O backend opcional `crisper_whisper`
+usa:
 
 ```bash
 uv sync --extra crisper
 ```
+
+O golden smoke `pytest -m real_media` é opt-in e usa `VF_CUT_GOLDEN_VIDEO` se
+definido; sem ele, gera um MP4 sintético com fala via filtro FFmpeg `flite`
+(ou uma mídia em `TesteRapido/`). Se não houver `VF_CUT_GOLDEN_VIDEO`,
+`TesteRapido/` nem `flite`, o teste falha explicitamente instruindo
+`VF_CUT_GOLDEN_VIDEO=<caminho.mp4>`.
 ````
 
 ## File: vf-cut.bat

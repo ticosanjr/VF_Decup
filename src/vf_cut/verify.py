@@ -58,7 +58,7 @@ def _tokens(text: str) -> list[str]:
 
 
 def compute_plan_signature(plan: CutPlan) -> str:
-    """Return a deterministic SHA-256 of plan version and audio/video segments."""
+    """Return a deterministic SHA-256 of plan version and cut segments."""
     payload = {
         "version": plan.version,
         "segments": [
@@ -69,6 +69,8 @@ def compute_plan_signature(plan: CutPlan) -> str:
                 "audio_source_out_sample": segment.audio_source_out_sample,
                 "fade_in_samples": segment.fade_in_samples,
                 "fade_out_samples": segment.fade_out_samples,
+                "force_fade_in": segment.force_fade_in,
+                "force_fade_out": segment.force_fade_out,
             }
             for segment in plan.segments
         ],
@@ -118,7 +120,7 @@ def render_edited_audio_16k(
     plan: CutPlan,
     audio_16k: np.ndarray,
 ) -> tuple[np.ndarray, list[dict[str, object]]]:
-    """Concatenate segment audio in memory with exact linear fades."""
+    """Concatenate edited audio applying linear fades and returning seams."""
     audio = np.asarray(audio_16k, dtype=np.float32)
     if audio.ndim != 1:
         raise ValueError("audio_16k must be one-dimensional")
@@ -143,24 +145,30 @@ def render_edited_audio_16k(
     seams: list[dict[str, object]] = []
     cumulative = 0
     previous_clip_id = ""
+    previous_segment = None
     for index, (segment, size) in enumerate(segment_specs):
-        if index > 0:
+        if index > 0 and previous_segment is not None:
             seam_edit_sec = cumulative / VERIFY_SAMPLE_RATE
-            risky = any(
-                abs(item.edit_sec - seam_edit_sec) <= SEAM_RISKY_TOLERANCE_SEC
-                or item.clip_id in {previous_clip_id, segment.clip_id}
-                for item in plan.risky_cuts
+            risky = bool(
+                previous_segment.force_fade_out
+                or segment.force_fade_in
+                or any(
+                    abs(item.edit_sec - seam_edit_sec) <= SEAM_RISKY_TOLERANCE_SEC
+                    or item.clip_id in {previous_clip_id, segment.clip_id}
+                    for item in plan.risky_cuts
+                )
             )
             seams.append(
                 {
                     "seam_edit_sec": round(seam_edit_sec, 6),
                     "left_clip_id": previous_clip_id,
                     "right_clip_id": segment.clip_id,
-                    "risky": bool(risky),
+                    "risky": risky,
                 }
             )
         cumulative += size
         previous_clip_id = segment.clip_id
+        previous_segment = segment
     return rendered, seams
 
 
@@ -225,6 +233,7 @@ def _risky_seams(
     risky_indices: set[int] = set()
     segments_by_clip = {segment.clip_id: segment for segment in plan.segments}
     dropped_clip_ids = set(plan.dropped_clip_ids)
+    dropped_word_ids = set(plan.dropped_word_ids)
     retake_clip_ids = {
         clip.clip_id
         for clip in graph.clips
@@ -235,16 +244,27 @@ def _risky_seams(
         for word in graph.words
         if "RETAKE_CANDIDATE" in word.flags
     }
+    trim_clip_ids = {trim.clip_id for trim in plan.applied_trims}
     trim_words = [
         word
         for word in graph.words
-        if word.dropped and word.drop_reason in {"trim", "range"}
+        if (
+            word.dropped
+            and (
+                word.drop_reason in {"trim", "range"}
+                or word.clip_id in trim_clip_ids
+            )
+        )
+        or word.word_id in dropped_word_ids
     ]
     for index, seam in enumerate(seams):
         seam_sec = float(seam["seam_edit_sec"])
         left = segments_by_clip.get(str(seam["left_clip_id"]))
         right = segments_by_clip.get(str(seam["right_clip_id"]))
         risky = False
+        if left is not None and right is not None:
+            if left.force_fade_out or right.force_fade_in:
+                risky = True
         for item in plan.risky_cuts:
             if (
                 abs(item.edit_sec - seam_sec) <= SEAM_RISKY_TOLERANCE_SEC
@@ -252,7 +272,7 @@ def _risky_seams(
             ):
                 risky = True
                 break
-        if not risky and plan.applied_trims:
+        if not risky and plan.applied_trims and not trim_words:
             risky = True
         if not risky and left is not None and right is not None:
             gap_start = left.audio_source_out_sample
@@ -280,6 +300,18 @@ def _risky_seams(
                     if (
                         clip.end_sample > min(gap_start, gap_end) - 48000
                         and clip.start_sample < max(gap_start, gap_end) + 48000
+                    ):
+                        risky = True
+                        break
+            if not risky:
+                low_gap = min(gap_start, gap_end) - 48000
+                high_gap = max(gap_start, gap_end) + 48000
+                for word in graph.words:
+                    if word.word_id not in retake_words or not word.dropped:
+                        continue
+                    if (
+                        word.acoustic_end_sample > low_gap
+                        and word.acoustic_start_sample < high_gap
                     ):
                         risky = True
                         break
@@ -341,68 +373,64 @@ def _transcribe_windows(
     hotwords: str | None,
     model_factory: Callable[..., Any] | None,
 ) -> tuple[list[dict[str, object]], list[str]]:
+    del plan
     if not windows:
         return [], []
     requested_device = "cuda" if detect_cuda_available() else "cpu"
     compute_type = "float16" if requested_device == "cuda" else "int8"
-    model: Any = None
+    model = asr._load_model(
+        model_size,
+        device=requested_device,
+        compute_type=compute_type,
+        model_factory=model_factory,
+    )
     heard: list[dict[str, object]] = []
     texts: list[str] = []
-    try:
-        model = asr._load_model(
-            model_size,
-            device=requested_device,
-            compute_type=compute_type,
-            model_factory=model_factory,
-        )
-        for start, end in windows:
-            window_audio = rendered[start:end]
-            if window_audio.size == 0:
-                continue
-            kwargs: dict[str, object] = {
-                "language": language or None,
-                "word_timestamps": True,
-                "condition_on_previous_text": False,
-                "vad_filter": False,
-                "beam_size": 5,
-            }
-            if hotwords:
-                kwargs["hotwords"] = hotwords
-            segments, _info = model.transcribe(window_audio, **kwargs)
-            window_offset_sec = start / VERIFY_SAMPLE_RATE
-            for segment in segments:
-                text = str(_value(segment, "text", "") or "").strip()
-                if text:
-                    texts.append(text)
-                seg_start = float(_value(segment, "start", 0.0) or 0.0)
-                for raw_word in _value(segment, "words", None) or []:
-                    word = str(_value(raw_word, "word", "") or "").strip()
-                    if not word:
-                        continue
-                    word_start = float(
-                        _value(raw_word, "start", seg_start) or seg_start
-                    )
-                    word_end = float(
-                        _value(raw_word, "end", word_start) or word_start
-                    )
+    for start, end in windows:
+        window_audio = rendered[start:end]
+        if window_audio.size == 0:
+            continue
+        candidates: dict[str, object] = {
+            "language": language or None,
+            "word_timestamps": True,
+            "condition_on_previous_text": False,
+        }
+        if hotwords:
+            candidates["hotwords"] = hotwords
+        kwargs = asr._supported_transcribe_kwargs(model.transcribe, candidates)
+        segments, _info = model.transcribe(window_audio, **kwargs)
+        window_offset_sec = start / VERIFY_SAMPLE_RATE
+        for segment in segments:
+            text = str(_value(segment, "text", "") or "").strip()
+            if text:
+                texts.append(text)
+            seg_start = float(_value(segment, "start", 0.0) or 0.0)
+            for raw_word in _value(segment, "words", None) or []:
+                word = str(_value(raw_word, "word", "") or "").strip()
+                if not word:
+                    continue
+                word_start = float(
+                    _value(raw_word, "start", seg_start) or seg_start
+                )
+                word_end = float(
+                    _value(raw_word, "end", word_start) or word_start
+                )
+                heard.append(
+                    {
+                        "word": word,
+                        "start_sec": round(window_offset_sec + word_start, 3),
+                        "end_sec": round(window_offset_sec + word_end, 3),
+                    }
+                )
+            if not (_value(segment, "words", None) or []):
+                for token in _tokens(text):
                     heard.append(
                         {
-                            "word": word,
-                            "start_sec": round(window_offset_sec + word_start, 3),
-                            "end_sec": round(window_offset_sec + word_end, 3),
+                            "word": token,
+                            "start_sec": round(window_offset_sec + seg_start, 3),
+                            "end_sec": round(window_offset_sec + seg_start, 3),
                         }
                     )
-                if not (_value(segment, "words", None) or []):
-                    for token in _tokens(text):
-                        heard.append(
-                            {
-                                "word": token,
-                                "start_sec": round(window_offset_sec + seg_start, 3),
-                                "end_sec": round(window_offset_sec + seg_start, 3),
-                            }
-                        )
-    finally:
-        asr.unload_asr_models()
     return heard, texts
 
 
@@ -527,42 +555,49 @@ def run_read_only_verify(
     if not force_verify:
         cached = _cache_summary(work, signature)
         if cached is not None:
+            asr.unload_asr_models()
             return cached
 
-    rendered, seams = render_edited_audio_16k(plan, audio)
-    max_allowed_ms = max(plan.spacing.sentence_gap_ms + 350, 750)
-    noise_floor_db = (
-        graph.noise_floor_db
-        if np.isfinite(graph.noise_floor_db)
-        else estimate_noise_floor_db(np.empty(0, dtype=np.float64))
-    )
-    hf_floor_db = (
-        graph.hf_noise_floor_db
-        if np.isfinite(graph.hf_noise_floor_db)
-        else estimate_hf_noise_floor_db(np.empty(0, dtype=np.float64))
-    )
-    dead = detect_dead_silences(
-        rendered,
-        noise_floor_db=noise_floor_db,
-        hf_floor_db=hf_floor_db,
-        max_allowed_silence_ms=max_allowed_ms,
-    )
-    windows = _select_windows(
-        plan,
-        graph,
-        rendered,
-        seams,
-        full_verify=full_verify,
-    )
-    heard, texts = _transcribe_windows(
-        windows,
-        rendered,
-        plan=plan,
-        language=language,
-        model_size=model_size,
-        hotwords=hotwords,
-        model_factory=model_factory,
-    )
+    dead: list[dict[str, object]] = []
+    heard: list[dict[str, object]] = []
+    texts: list[str] = []
+    try:
+        rendered, seams = render_edited_audio_16k(plan, audio)
+        max_allowed_ms = max(plan.spacing.sentence_gap_ms + 350, 750)
+        noise_floor_db = (
+            graph.noise_floor_db
+            if np.isfinite(graph.noise_floor_db)
+            else estimate_noise_floor_db(np.empty(0, dtype=np.float64))
+        )
+        hf_floor_db = (
+            graph.hf_noise_floor_db
+            if np.isfinite(graph.hf_noise_floor_db)
+            else estimate_hf_noise_floor_db(np.empty(0, dtype=np.float64))
+        )
+        dead = detect_dead_silences(
+            rendered,
+            noise_floor_db=noise_floor_db,
+            hf_floor_db=hf_floor_db,
+            max_allowed_silence_ms=max_allowed_ms,
+        )
+        windows = _select_windows(
+            plan,
+            graph,
+            rendered,
+            seams,
+            full_verify=full_verify,
+        )
+        heard, texts = _transcribe_windows(
+            windows,
+            rendered,
+            plan=plan,
+            language=language,
+            model_size=model_size,
+            hotwords=hotwords,
+            model_factory=model_factory,
+        )
+    finally:
+        asr.unload_asr_models()
     repetitions = _heard_repetitions(heard, plan)
     elapsed = time.perf_counter() - started
 

@@ -1,4 +1,25 @@
-"""Pydantic models and exact rational helpers for vf-cut v6.0."""
+"""Pydantic models and exact rational helpers for vf-cut v6.0.
+
+Contract audit (Fase 1, vf-core + sibling MCPs):
+- ``vf_core.contracts.JobState.cut_aligned_words_path`` stores the path to the
+  aligned words file. Sibling consumers (vf-shorts ``_propagate_aligned_words``
+  and vf-captions) expect ``aligned_words.json`` to be a JSON object with a
+  ``version`` string and an ``entries`` mapping
+  ``clip_key -> [{"text": str, "start_sample": int, "end_sample": int, ...}]``
+  using 48 kHz source-clock samples (extra keys are preserved). Consumers
+  filter ``start_sample/48000`` / ``end_sample/48000`` against their window.
+- ``EditedTranscript`` (vf_core.contracts): ``schema_version=1``, ``origin``,
+  ``language``, ``source_video``, ``edited_video``, ``fps_num``, ``fps_den``,
+  ``width``, ``height``, ``edited_duration_sec`` and ``sentences`` with
+  ``EditedSentence``/``EditedWord`` using edited/source start/end seconds.
+- ``edited_audio_envelope.json`` is ``vf_core.contracts.AudioEnvelope``:
+  ``schema_version=1``, ``sample_rate=16000``, ``hop_ms=10``,
+  ``noise_floor_db``, ``rms_db_10ms: list[float]``.
+- ``base_timeline.json`` is ``vf_core.envelope.BaseTimeline``:
+  ``schema_version=1``, ``source_video``, ``edited_duration_sec``,
+  ``profile: KdenliveProfile``, ``assets: list[KdenliveAsset]``,
+  ``tracks: list[KdenliveTrackSpec]``.
+"""
 
 from __future__ import annotations
 
@@ -302,6 +323,9 @@ class MediaInfo(BaseModel):
     video_start_time_sec: float = 0.0
     audio_start_time_sec: float = 0.0
     applied_gain_db: float = 0.0
+    is_vfr: bool = False
+    r_frame_rate: str = ""
+    avg_frame_rate: str = ""
 
     @property
     def fps(self) -> Fraction:
@@ -583,6 +607,10 @@ class CutSegment(BaseModel):
     first_word_start_sample: int = Field(ge=0)
     last_word_end_sample: int = Field(ge=0)
     applied_join_in: CutMode = "hard"
+    audio_trim_in_ms: float = Field(default=0.0, ge=0.0)
+    audio_trim_out_ms: float = Field(default=0.0, ge=0.0)
+    force_fade_in: bool = False
+    force_fade_out: bool = False
 
     @model_validator(mode="after")
     def _check_bounds(self) -> CutSegment:
@@ -666,6 +694,7 @@ class CutPlan(BaseModel):
     verify_cached: bool = False
     aligner_error: str | None = None
     dropped_clip_ids: list[int] = Field(default_factory=list)
+    dropped_word_ids: list[int] = Field(default_factory=list)
     confirmed_keep_clip_ids: list[int] = Field(default_factory=list)
     confirm_verify_clip_ids: list[int] = Field(default_factory=list)
     review_flags: list[ReviewFlag] = Field(default_factory=list)
@@ -678,6 +707,17 @@ class CutPlan(BaseModel):
     offset_status: str = ""
     risky_cuts: list[RiskyCut] = Field(default_factory=list)
     verify_summary: VerifySummary | None = None
+
+    @property
+    def profile(self) -> AggressivenessProfile:
+        """Legacy read-only profile alias derived from the v6 spacing config."""
+        return AggressivenessProfile(
+            min_silence_ms=self.spacing.min_cut_silence_ms,
+            max_pause_ms=self.spacing.word_gap_ms,
+            pad_before_ms=max(30, self.spacing.edge_guard_ms),
+            pad_after_ms=max(50, self.spacing.edge_guard_ms),
+            crossfade_ms=self.spacing.crossfade_ms,
+        )
 
     @model_validator(mode="after")
     def _check_plan(self) -> CutPlan:
