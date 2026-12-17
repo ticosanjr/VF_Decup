@@ -1,0 +1,144 @@
+# vf-cut v6.0.0
+
+Motor standalone de decupagem **Word-Atomic** para vídeos falados. O áudio é
+extraído uma única vez em 16 kHz e normalizado em memória; o Whisper batched
+transcreve macro-chunks do VAD Silero; o alinhador global **MMS-300M**
+(`torchaudio.pipelines.MMS_FA`) alinha 100% das palavras; o planejador aplica
+espaçamento por palavra/frase, trims por palavra e gates editoriais; a
+verificação cirúrgica audita a timeline editada e o exportador gera Kdenlive
+(default) e, opt-in, MP4 `preview`/`final` via melt.
+
+## Instalação em 2 passos (Windows)
+
+Use o `.bat` unificado `vf-cut.bat` (menu interativo) ou os comandos diretos:
+
+```bat
+vf-cut.bat install
+vf-cut.bat prepare "C:\Edicao\Meu Video"
+vf-cut.bat test "C:\Edicao\Meu Video"
+```
+
+1. **Instalar o motor (uma única vez):** rode `vf-cut.bat install` (ou dê
+   duplo clique em `instalar_vf_cut.bat`, que delega para ele). O script
+   instala/valida `uv` e FFmpeg/ffprobe, sincroniza `uv sync --extra align`
+   com `torch`, `torchaudio` (MMS-300M) e `transformers`, e confirma
+   `vf-cut --version` + `vf-cut-mcp --check`. Os wrappers antigos de
+   `vf-cut` continuam funcionando.
+
+2. **Preparar cada pasta de edição:** rode
+   `vf-cut.bat prepare "C:\Edicao\Meu Video"` (ou
+   `preparar_pasta_vf_cut.bat "C:\Edicao\Meu Video"`). Sem argumento, o
+   script pede o caminho. Ele registra o MCP apenas em
+   `<pasta>\opencode.json`, copia o `AGENTS.md`, preserva configurações
+   existentes e instala o comando OpenCode **`/testarVFDecup`** em
+   `<pasta>\.opencode\commands\testarVFDecup.md` (e compatibilidade em
+   `.opencode\command\`). Abra o OpenCode na pasta e digite
+   `/testarVFDecup` para rodar o teste completo de ponta a ponta.
+
+O modo `vf-cut.bat` sem argumentos abre o menu com instalar/atualizar,
+preparar pasta para o MCP e teste completo local (`pytest -q` + health +
+validação dos arquivos preparados).
+
+Requisitos: Windows 11 x64 ou Linux, Python >= 3.11, `uv`, FFmpeg/ffprobe no
+PATH e internet na primeira execução. O modelo Whisper `large-v3` e o pacote
+MMS-300M são baixados na primeira execução do alinhamento.
+
+No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
+`PYTHONIOENCODING=utf-8` e grava essas variáveis no `opencode.json`; o
+`setup_local.py` preserva outras configurações existentes.
+
+## Arquitetura Word-Atomic v6.0.0
+
+1. **Mídia single-pass** (`media.py`): uma única extração FFmpeg 16 kHz PCM16,
+   normalização linear em memória (ganho `[-12, +20] dB`, soft-clip `tanh`
+   acima de `0.85`, alvo `-18 dBFS` ativo), envelopes `rms_10ms.npy` e
+   `hf_rms_10ms.npy`, cache validado por `NORM_VERSION`
+   (`v6_mem_linear_16lufs`).
+2. **Acústica vetorizada** (`acoustic.py`): RMS e fricativas `2,5–7,5 kHz` em
+   passada única, pisos de ruído, vale acústico, `expand_word_acoustic_bounds`
+   (protege `/s, z, f, ʃ/` sem invadir vizinhos) e
+   `snap_coarticulation_cut`.
+3. **ASR batched** (`asr.py`): Silero VAD 10 ms, macro-chunks de até 28 s
+   quebrando em silêncios >= 1,2 s, `BatchedInferencePipeline` em GPU,
+   fallback explícito CUDA → CPU `int8`, filtro de alucinação por compressão
+   (> 2,4) e taxa impossível (> 8,5 wps com >= 5 tokens).
+4. **Alinhador global MMS-300M** (`aligner.py`): janelas de até 60 s, tokens
+   ASCII compatíveis com `MMS_FA`, normalização de números PT/EN/IT, Viterbi
+   forçado, fallback `whisper_fallback` por baixa confiança/token vazio/desvio
+   > 1,5 s, monotonicidade estrita e cache atômico `aligned_words.json`.
+5. **Grafo de palavras** (`graph.py`): `WordGraph` com `WordNode` (limites
+   fonéticos/acústicos em 48 kHz), clips de leitura (frase, pausa >= 350 ms,
+   máximo 25 palavras), intercalação de `non_speech_audio` e Camada 1
+   determinística: `HALLUCINATION`, `FILLER`, `INTERNAL_STUTTER`,
+   `RETAKE_CANDIDATE`, `INTERNAL_RESTART`, `ABORTED` e `retake_group`, com
+   proteção de enumerações retóricas.
+6. **Planejador Word-Atomic** (`planner.py`): espaçamento simples por
+   `word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms` e
+   `crossfade_ms` (presets `tight`/`balanced`/`relaxed` + overrides legados);
+   remoção/aparamento por palavra (`trim_clips`/`excise_ranges`), micro-slip
+   sub-frame com lip-sync e continuidade exata, `RemovedSegment`,
+   `LongSilentGap` >= 30 s, gates de repetição/destreza/continuidade e
+   `auto_apply_safe_actions` (até 3 passadas com rollback).
+7. **Relatórios `vf_core`** (`reports.py`): `EditedTranscript` editado e de
+   origem, `AudioEnvelope`, `cut_plan.json`, `cut_audit.md`,
+   `review_script.md`, `cut_plan.csv`, `dropped_clips_diff.md` e
+   `edited_transcript.json`.
+8. **Micro-verify cirúrgico** (`verify.py`): auditoria acústica determinística
+   em 100% da timeline editada, detecção de silêncios mortos em duas bandas,
+   ASR apenas em janelas de 3 s ao redor de emendas de risco (ou timeline
+   completa com `full_verify=True`), cache por `plan_signature`, gravação de
+   `verify_report.json` + `verify_script.md` e descarregamento de VRAM.
+9. **Exportação** (`nle.py` + `vf_core.melt`): Kdenlive (default) e
+   `preview`/`final` MP4 opt-in renderizando o `.kdenlive` via melt
+   (`melt_missing` sem melt); validação de frames/duração, lock por
+   `work_dir`, `_dados/state/*`, `_relatorios/*` e publicação no cache
+   compartilhado `_vf_cache/`.
+
+## Tools MCP
+
+| Tool | Função |
+| --- | --- |
+| `cut_health` | FFmpeg, ffprobe, NVENC, disco, Silero VAD (`compute_vad_probs_10ms`), `code_mtime` e probe real do MMS-300M (`aligner.probe.ok`/`device_used`). |
+| `cut_analyze` | Pipeline v6.0.0 completo em 1 passada: assets, Whisper batched, MMS-300M, `WordGraph` e relatórios; aceita `sample_only`. |
+| `cut_transcript` | Lista clipes com `start_sec`/`end_sec`, flags, palavras e `read_progress`. |
+| `cut_plan` | Espaçamento por palavra/frase (`word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`), trims/excisões, gates, `auto_apply_safe_actions`, `verify_audio` e `full_verify`. |
+| `cut_export` | Kdenlive (default) e MP4 `preview`/`final` opt-in via melt; `require_verify=True` bloqueia gates pendentes; aceita `text_corrections`. |
+| `cut_reuse_or_status` | Reusa a base verificada do `_vf_cache/` ou diagnostica cache miss sem rodar Whisper. |
+| `cut_locate_phrase` | Localiza palavra/frase no transcript pré-corte com `clip_id`, índices e `numbered_words`. |
+
+O playbook operacional está em `AGENTS.md`.
+
+## CLI
+
+```bash
+vf-cut health
+vf-cut analyze video.mp4 ./work --language pt --model-size large-v3
+vf-cut analyze video.mp4 ./work --sample-only
+vf-cut analyze video.mp4 ./work --glossary "OpenCode" --glossary "FastAPI"
+vf-cut transcript ./work --limit 40 --include-words
+vf-cut plan ./work --dry-run
+vf-cut plan ./work --word-gap-ms 40 --sentence-gap-ms 110 --min-cut-silence-ms 160
+vf-cut plan ./work --verify-audio
+vf-cut plan ./work --full-verify --verify-audio
+vf-cut plan ./work --update-mode merge --add-discard-clip-id 7
+vf-cut export ./work --output-dir ./exports
+```
+
+## Instalação manual e validação
+
+```bash
+uv sync --extra align
+uv run vf-cut health
+uv run ruff check src tests
+uv run pytest -q
+uv run vf-cut --version
+uv run vf-cut-mcp --check
+```
+
+O extra `align` usa PyTorch + `torchaudio` (`MMS_FA`) e `transformers`; não
+requer `pyctcdecode` nem `kenlm`. Há fallback CPU, mas CUDA é recomendado para
+o alinhamento MMS-300M. O backend opcional `crisper_whisper` usa:
+
+```bash
+uv sync --extra crisper
+```
