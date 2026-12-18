@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from vf_cut import acoustic, media, models
+from vf_decup import acoustic, media, models
 
 
 def _word(

@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "vf-cut"
+name = "vf_decup"
 version = "6.0.0"
 description = "Standalone AI rough-cut engine with MCP tools"
 readme = "README.md"
@@ -35,8 +35,8 @@ align = [
 ]
 
 [project.scripts]
-vf-cut = "vf_cut.cli:main"
-vf-cut-mcp = "vf_cut.mcp_server:main"
+vf_decup = "vf_decup.cli:main"
+vf_decup-mcp = "vf_decup.mcp_server:main"
 
 [dependency-groups]
 dev = [
@@ -55,10 +55,10 @@ torchaudio = { index = "pytorch-cu128" }
 vf-core = { path = "vendor/vf-core", editable = true }
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/vf_cut"]
+packages = ["src/vf_decup"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"AGENTS.md" = "vf_cut/AGENTS.md"
+"AGENTS.md" = "vf_decup/AGENTS.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -77,4 +77,4 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["vf_cut"]
+known-first-party = ["vf_decup"]

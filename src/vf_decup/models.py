@@ -1,4 +1,4 @@
-"""Pydantic models and exact rational helpers for vf-cut v6.0.
+"""Pydantic models and exact rational helpers for vf_decup v6.0.
 
 Contract audit (Fase 1, vf-core + sibling MCPs):
 - ``vf_core.contracts.JobState.cut_aligned_words_path`` stores the path to the
@@ -724,7 +724,7 @@ class CutPlan(BaseModel):
         if self.version != PLAN_VERSION:
             raise ValueError(
                 f"unsupported cut plan version {self.version!r}; "
-                f"run cut_plan again with vf-cut v{PLAN_VERSION}"
+                f"run cut_plan again with vf_decup v{PLAN_VERSION}"
             )
         if not self.segments:
             if self.total_timeline_samples != 0:

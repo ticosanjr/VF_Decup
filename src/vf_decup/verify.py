@@ -1,4 +1,4 @@
-"""Read-only acoustic audit and surgical micro-verify for vf-cut v6.0."""
+"""Read-only acoustic audit and surgical micro-verify for vf_decup v6.0."""
 
 from __future__ import annotations
 

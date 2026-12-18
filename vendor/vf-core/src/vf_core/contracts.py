@@ -81,7 +81,7 @@ class EditedTranscript(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal[1] = 1
-    origin: Literal["vf_cut", "fallback_asr"] = "vf_cut"
+    origin: Literal["vf_decup", "fallback_asr"] = "vf_decup"
     language: str = "pt"
     source_video: str = Field(min_length=1)
     edited_video: str = ""

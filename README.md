@@ -1,4 +1,4 @@
-# vf-cut v6.0.0
+# vf_decup v6.0.0
 
 Motor standalone de decupagem **Word-Atomic** para vídeos falados. O áudio é
 extraído uma única vez em 16 kHz e normalizado em memória por loudness
@@ -11,24 +11,24 @@ verificação cirúrgica audita a timeline editada e o exportador gera Kdenlive
 
 ## Instalação em 2 passos (Windows)
 
-Use o `.bat` unificado `vf-cut.bat` (menu interativo) ou os comandos diretos:
+Use o `.bat` unificado `vf_decup.bat` (menu interativo) ou os comandos diretos:
 
 ```bat
-vf-cut.bat install
-vf-cut.bat prepare "C:\Edicao\Meu Video"
-vf-cut.bat test "C:\Edicao\Meu Video"
+vf_decup.bat install
+vf_decup.bat prepare "C:\Edicao\Meu Video"
+vf_decup.bat test "C:\Edicao\Meu Video"
 ```
 
-1. **Instalar o motor (uma única vez):** rode `vf-cut.bat install` (ou dê
-   duplo clique em `instalar_vf_cut.bat`, que delega para ele). O script
+1. **Instalar o motor (uma única vez):** rode `vf_decup.bat install` (ou dê
+   duplo clique em `instalar_vf_decup.bat`, que delega para ele). O script
    instala/valida `uv` e FFmpeg/ffprobe, sincroniza `uv sync --extra align`
    com `torch`, `torchaudio` (MMS-300M) e `transformers`, e confirma
-   `vf-cut --version` + `vf-cut-mcp --check`. Os wrappers antigos de
-   `vf-cut` continuam funcionando.
+   `vf_decup --version` + `vf_decup-mcp --check`. Os wrappers antigos de
+   `vf_decup` continuam funcionando.
 
 2. **Preparar cada pasta de edição:** rode
-   `vf-cut.bat prepare "C:\Edicao\Meu Video"` (ou
-   `preparar_pasta_vf_cut.bat "C:\Edicao\Meu Video"`). Sem argumento, o
+   `vf_decup.bat prepare "C:\Edicao\Meu Video"` (ou
+   `preparar_pasta_vf_decup.bat "C:\Edicao\Meu Video"`). Sem argumento, o
    script pede o caminho. Ele registra o MCP apenas em
    `<pasta>\opencode.json`, copia o `AGENTS.md`, preserva configurações
    existentes e instala o comando OpenCode **`/testarVFDecup`** em
@@ -36,7 +36,7 @@ vf-cut.bat test "C:\Edicao\Meu Video"
    `.opencode\command\`). Abra o OpenCode na pasta e digite
    `/testarVFDecup` para rodar o teste completo de ponta a ponta.
 
-O modo `vf-cut.bat` sem argumentos abre o menu com instalar/atualizar,
+O modo `vf_decup.bat` sem argumentos abre o menu com instalar/atualizar,
 preparar pasta para o MCP e teste completo local (`pytest -q` + health +
 validação dos arquivos preparados).
 
@@ -44,7 +44,7 @@ Requisitos: Windows 11 x64 ou Linux, Python >= 3.11, `uv`, FFmpeg/ffprobe no
 PATH e internet na primeira execução. O modelo Whisper `large-v3` e o pacote
 MMS-300M são baixados na primeira execução do alinhamento.
 
-No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
+No Windows, o instalador encerra `vf_decup-mcp.exe`, seta `PYTHONUTF8=1` e
 `PYTHONIOENCODING=utf-8` e grava essas variáveis no `opencode.json`; o
 `setup_local.py` preserva outras configurações existentes.
 
@@ -119,32 +119,32 @@ O playbook operacional está em `AGENTS.md`.
 ## CLI
 
 ```bash
-vf-cut health
-vf-cut analyze video.mp4 ./work --language pt --model-size large-v3
-vf-cut analyze video.mp4 ./work --sample-only
-vf-cut analyze video.mp4 ./work --glossary "OpenCode" --glossary "FastAPI"
-vf-cut transcript ./work --limit 40 --include-words
-vf-cut transcript ./work --compact
-vf-cut plan ./work --dry-run
-vf-cut plan ./work --word-gap-ms 40 --sentence-gap-ms 110 --min-cut-silence-ms 160
-vf-cut plan ./work --discard-word-id 12
-vf-cut plan ./work --verify-audio
-vf-cut plan ./work --full-verify --verify-audio
-vf-cut plan ./work --update-mode merge --add-discard-clip-id 7
-vf-cut plan ./work --update-mode merge --add-discard-word-id 12
-vf-cut export ./work --output-dir ./exports
+vf_decup health
+vf_decup analyze video.mp4 ./work --language pt --model-size large-v3
+vf_decup analyze video.mp4 ./work --sample-only
+vf_decup analyze video.mp4 ./work --glossary "OpenCode" --glossary "FastAPI"
+vf_decup transcript ./work --limit 40 --include-words
+vf_decup transcript ./work --compact
+vf_decup plan ./work --dry-run
+vf_decup plan ./work --word-gap-ms 40 --sentence-gap-ms 110 --min-cut-silence-ms 160
+vf_decup plan ./work --discard-word-id 12
+vf_decup plan ./work --verify-audio
+vf_decup plan ./work --full-verify --verify-audio
+vf_decup plan ./work --update-mode merge --add-discard-clip-id 7
+vf_decup plan ./work --update-mode merge --add-discard-word-id 12
+vf_decup export ./work --output-dir ./exports
 ```
 
 ## Instalação manual e validação
 
 ```bash
 uv sync --extra align
-uv run vf-cut health
+uv run vf_decup health
 uv run ruff check src tests
 uv run pytest -m "not real_media" -q
 uv run pytest -m real_media -s
-uv run vf-cut --version
-uv run vf-cut-mcp --check
+uv run vf_decup --version
+uv run vf_decup-mcp --check
 ```
 
 O extra `align` usa PyTorch CUDA (`cu128`) + `torchaudio` (`MMS_FA`) e
@@ -156,8 +156,8 @@ usa:
 uv sync --extra crisper
 ```
 
-O golden smoke `pytest -m real_media` é opt-in e usa `VF_CUT_GOLDEN_VIDEO` se
+O golden smoke `pytest -m real_media` é opt-in e usa `VF_DECUP_GOLDEN_VIDEO` se
 definido; sem ele, gera um MP4 sintético com fala via filtro FFmpeg `flite`
-(ou uma mídia em `TesteRapido/`). Se não houver `VF_CUT_GOLDEN_VIDEO`,
+(ou uma mídia em `TesteRapido/`). Se não houver `VF_DECUP_GOLDEN_VIDEO`,
 `TesteRapido/` nem `flite`, o teste falha explicitamente instruindo
-`VF_CUT_GOLDEN_VIDEO=<caminho.mp4>`.
+`VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>`.

@@ -1,4 +1,4 @@
-"""Thin command-line entrypoint for vf-cut."""
+"""Thin command-line entrypoint for vf_decup."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def _parse_output_names(values: list[str]) -> dict[str, str]:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vf-cut")
+    parser = argparse.ArgumentParser(prog="vf_decup")
     parser.add_argument("--version", action="version", version=__version__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 

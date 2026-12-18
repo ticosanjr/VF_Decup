@@ -1,5 +1,5 @@
-# vf-cut v6.0.0 — Word-Atomic, MMS-300M e cache compartilhado
-Você opera o motor `vf-cut` via MCP. Trabalhe dentro da pasta do vídeo.
+# vf_decup v6.0.0 — Word-Atomic, MMS-300M e cache compartilhado
+Você opera o motor `vf_decup` via MCP. Trabalhe dentro da pasta do vídeo.
 ## Pergunta única no início (NUNCA pergunte depois)
 Padrão do usuário: `aggressiveness="tight"`, `cut_mode="hard"`, `targets=["kdenlive"]` (preview/final são opt-in; para tela de código/terminal use `preview_height=720`). Retakes: remover takes repetidos mantendo o último; patrocínio e `[FILLER]` mantidos; silêncios e B-roll mudo cortados.
 1. Confirme em **um único bloco curto** apenas o que faltar: vídeo(s) + tema/glossário e se mantém o padrão acima. Sem glossário, rode `cut_analyze(..., sample_only=True)`, extraia 15–35 termos de `sample_text` e repita com `glossary=[...]`.
@@ -11,8 +11,8 @@ para executar o teste completo: seleciona mídia (ou gera MP4 sintético),
 roda `cut_health`, `cut_analyze`, lê 100% do `cut_transcript`,
 `cut_locate_phrase`, `cut_plan` com micro-verify, `cut_export` Kdenlive,
 valida os artefatos e `cut_reuse_or_status`, e devolve um relatório PASS/FAIL.
-No Windows, `vf-cut.bat` (menu) concentra instalação, preparação da pasta e
-teste local; `instalar_vf_cut.bat` e `preparar_pasta_vf_cut.bat` delegam para
+No Windows, `vf_decup.bat` (menu) concentra instalação, preparação da pasta e
+teste local; `instalar_vf_decup.bat` e `preparar_pasta_vf_decup.bat` delegam para
 ele.
 
 ## Fluxo obrigatório (autônomo após o início)
@@ -36,4 +36,4 @@ ele.
 - `dry_run=True` não persiste estado; use `update_mode="merge"` com `add_*` para preservar descartes/trims anteriores (`add_discard_word_ids`/`remove_discard_word_ids` para palavras). Renders concorrentes no `cut_export` são isolados por `work_dir`.
 - Se `ok: false`, leia `error_code` e `fix_hint`; não apague arquivos.
 - Ao terminar, mostre `profile_used`, flags, gate, `applied_trims`, `long_silent_gaps`, `verify_summary`, avisos e saídas.
-- Erros de trim retornam `error_code` semântico com `fix_hint` (`trim_bounds_conflict`, `trim_word_mismatch`, `trim_index_out_of_range`, `overlapping_excisions`). O extra `align` precisa de `torch` + `torchaudio` (`MMS_FA`, CUDA `cu128` com fallback CPU) + `transformers`; rode `uv sync --extra align` se `aligner.ok` for falso. Golden smoke real: `uv run pytest -m real_media -s` (opcional `VF_CUT_GOLDEN_VIDEO=<caminho.mp4>`).
+- Erros de trim retornam `error_code` semântico com `fix_hint` (`trim_bounds_conflict`, `trim_word_mismatch`, `trim_index_out_of_range`, `overlapping_excisions`). O extra `align` precisa de `torch` + `torchaudio` (`MMS_FA`, CUDA `cu128` com fallback CPU) + `transformers`; rode `uv sync --extra align` se `aligner.ok` for falso. Golden smoke real: `uv run pytest -m real_media -s` (opcional `VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>`).

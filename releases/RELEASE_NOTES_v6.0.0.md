@@ -1,20 +1,25 @@
-# vf-cut v6.0.0 — Word-Atomic
+# vf_decup v6.0.0 — Word-Atomic
 
 Release da reescrita interna Word-Atomic, preservando 100% da interface MCP/CLI
 e dos protocolos de saída `vf_core`/Kdenlive.
 
+O nome canônico do projeto, pacote Python, CLI e servidor MCP é `vf_decup`.
+A preparação de pastas registra `vf_decup` em `opencode.json`, expõe o guia
+`VF_DECUP_GUIDE.md` (ou copia `AGENTS.md`) e mantém o comando
+`/testarVFDecup`.
+
 ## Instalação e uso no Windows
 
-1. Baixe `vf-cut-6.0.0-windows.zip` (ou clone o repositório) e extraia.
-2. Execute `vf-cut.bat` (menu interativo) ou:
+1. Baixe `vf_decup-6.0.0-windows.zip` (ou clone o repositório) e extraia.
+2. Execute `vf_decup.bat` (menu interativo) ou:
    ```bat
-   vf-cut.bat install
-   vf-cut.bat prepare "C:\Caminho\Da\Sua\Pasta"
-   vf-cut.bat test "C:\Caminho\Da\Sua\Pasta"
+   vf_decup.bat install
+   vf_decup.bat prepare "C:\Caminho\Da\Sua\Pasta"
+   vf_decup.bat test "C:\Caminho\Da\Sua\Pasta"
    ```
    O modo `install` instala/valida `uv` e FFmpeg/ffprobe, roda
    `uv sync --extra align` (`torch` CUDA `cu128` + `torchaudio`/MMS-300M +
-   `transformers`) e valida `vf-cut --version` + `vf-cut-mcp --check`.
+   `transformers`) e valida `vf_decup --version` + `vf_decup-mcp --check`.
    O modo `prepare` registra o MCP apenas em `<pasta>\opencode.json`, copia o
    `AGENTS.md`, preserva configurações e instala o comando OpenCode
    **`/testarVFDecup`** em `<pasta>\.opencode\commands\testarVFDecup.md`
@@ -23,8 +28,8 @@ e dos protocolos de saída `vf_core`/Kdenlive.
    teste completo (health → analyze → transcript → locate-phrase → plan com
    micro-verify → export Kdenlive → validação dos artefatos →
    reuse-or-status).
-3. Os wrappers `instalar_vf_cut.bat` e `preparar_pasta_vf_cut.bat` delegam
-   para o `vf-cut.bat` unificado.
+3. Os wrappers `instalar_vf_decup.bat` e `preparar_pasta_vf_decup.bat` delegam
+   para o `vf_decup.bat` unificado.
 
 O pacote inclui `vendor/vf-core` (cópia fiel da biblioteca compartilhada
 `vf-core 1.20.0`), permitindo `uv sync` standalone sem depender de pasta
@@ -90,6 +95,6 @@ irmã no monorepo.
   em CPU: health/analyze/transcript compacto/plan com micro-verify
   `dead_silences_count == 0`/export Kdenlive com 5 artefatos `vf_core`; melt
   ausente, render `preview` opt-in não executado)
-- `uv run vf-cut --version` — `6.0.0`
-- `uv run vf-cut-mcp --check` — exit 0, `package_version: 6.0.0`
-- `repomix-vf-cut-v6.0.0.md` gerado e empacotado em `releases/`.
+- `uv run vf_decup --version` — `6.0.0`
+- `uv run vf_decup-mcp --check` — exit 0, `package_version: 6.0.0`
+- `repomix-vf_decup-v6.0.0.md` gerado e empacotado em `releases/`.

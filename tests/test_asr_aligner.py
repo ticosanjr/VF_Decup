@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from vf_cut import aligner, asr, models, phonetics
+from vf_decup import aligner, asr, models, phonetics
 
 
 def _raw_word(

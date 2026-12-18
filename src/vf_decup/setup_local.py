@@ -1,4 +1,4 @@
-"""Register vf-cut in a local OpenCode workspace, never in the global config.
+"""Register vf_decup in a local OpenCode workspace, never in the global config.
 
 The ``align`` extra installs ``torch``, ``torchaudio`` (MMS-300M) and
 ``transformers``; ``_mcp_command`` launches the server with that extra.
@@ -24,12 +24,12 @@ from .mcp_server import run_self_check
 ALIGN_EXTRA = "align"
 
 _TESTAR_VFDECUP_DESCRIPTION = (
-    "Teste completo do vf-cut v6.0.0 (Word-Atomic) na pasta atual"
+    "Teste completo do vf_decup v6.0.0 (Word-Atomic) na pasta atual"
 )
-_TESTAR_VFDECUP_BODY = """# /testarVFDecup — teste completo do vf-cut v6.0.0
+_TESTAR_VFDECUP_BODY = """# /testarVFDecup — teste completo do vf_decup v6.0.0
 
-Execute um teste ponta a ponta do motor `vf-cut` v6.0.0 usando o MCP
-`vf-cut` registrado nesta pasta. Trabalhe dentro da pasta atual e
+Execute um teste ponta a ponta do motor `vf_decup` v6.0.0 usando o MCP
+`vf_decup` registrado nesta pasta. Trabalhe dentro da pasta atual e
 mostre um relatório PASS/FAIL claro ao final.
 
 1. **Mídia de teste**: procure um vídeo/áudio na pasta atual ou em
@@ -83,7 +83,7 @@ class SetupError(RuntimeError):
 
 
 def _project_root() -> Path | None:
-    """Return the source checkout root when vf-cut runs from a project."""
+    """Return the source checkout root when vf_decup runs from a project."""
     for parent in Path(__file__).resolve().parents:
         pyproject = parent / "pyproject.toml"
         if not pyproject.is_file():
@@ -92,7 +92,7 @@ def _project_root() -> Path | None:
             text = pyproject.read_text(encoding="utf-8")
         except OSError:
             continue
-        if re.search(r'^name\s*=\s*"vf-cut"', text, re.MULTILINE):
+        if re.search(r'^name\s*=\s*"vf_decup"', text, re.MULTILINE):
             return parent
     return None
 
@@ -191,12 +191,12 @@ def _mcp_command() -> list[str]:
             ALIGN_EXTRA,
             "--project",
             str(project_root),
-            "vf-cut-mcp",
+            "vf_decup-mcp",
         ]
     return [
         str(Path(sys.executable).resolve()),
         "-m",
-        "vf_cut.mcp_server",
+        "vf_decup.mcp_server",
     ]
 
 
@@ -207,7 +207,7 @@ def _guide_source() -> Path:
     packaged_guide = Path(__file__).resolve().parent / "AGENTS.md"
     if packaged_guide.is_file():
         return packaged_guide
-    raise SetupError("AGENTS.md not found; reinstall vf-cut with its package data")
+    raise SetupError("AGENTS.md not found; reinstall vf_decup with its package data")
 
 
 def _install_testar_command(target: Path) -> list[Path]:
@@ -234,12 +234,12 @@ def run(
     create: bool = False,
     self_check: bool = True,
 ) -> dict[str, Any]:
-    """Register the vf-cut MCP server in ``target_dir/opencode.json``.
+    """Register the vf_decup MCP server in ``target_dir/opencode.json``.
 
     Delegates the shared registration mechanics to
     ``vf_core.setup_local.register_mcp_package`` (global-config
     refusal, backup, BOM preservation, guide handling), keeping
-    the vf-cut public contract (``vf_cut_guide`` key, command and
+    the vf_decup public contract (``vf_decup_guide`` key, command and
     self-check) intact.
     """
     target = Path(target_dir).expanduser().resolve()
@@ -255,13 +255,13 @@ def run(
             target_dir,
             create=create,
             self_check=self_check,
-            server_name="vf-cut",
+            server_name="vf_decup",
             version=__version__,
             global_config_dirs_fn=default_global_config_dirs,
             mcp_command_fn=_mcp_command,
             guide_source_fn=_guide_source,
             run_self_check_fn=run_self_check,
-            guide_filename="VF_CUT_GUIDE.md",
+            guide_filename="VF_DECUP_GUIDE.md",
             preserve_bom=False,
         )
         command_paths = _install_testar_command(target)
@@ -272,7 +272,7 @@ def run(
         raise SetupError(str(exc)) from exc
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="vf-cut-setup-local")
+    parser = argparse.ArgumentParser(prog="vf_decup-setup-local")
     parser.add_argument("target_dir", nargs="?", help="local OpenCode project directory")
     parser.add_argument(
         "--create",
@@ -297,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             result = verify_align_runtime()
         except SetupError as exc:
-            print(f"vf-cut setup failed: {exc}", file=sys.stderr)
+            print(f"vf_decup setup failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             self_check=not args.no_self_check,
         )
     except Exception as exc:
-        print(f"vf-cut setup failed: {exc}", file=sys.stderr)
+        print(f"vf_decup setup failed: {exc}", file=sys.stderr)
         return 1
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))

@@ -3060,7 +3060,7 @@ dev = [
 ]
 
 [[package]]
-name = "vf-cut"
+name = "vf_decup"
 version = "6.0.0"
 source = { editable = "." }
 dependencies = [

@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 from vf_core.contracts import AudioEnvelope, EditedTranscript
 
-from vf_cut import graph as graph_module
-from vf_cut import models, planner, reports
+from vf_decup import graph as graph_module
+from vf_decup import models, planner, reports
 
 
 def _media(
@@ -20,7 +20,7 @@ def _media(
     fps_den: int = 1,
 ) -> models.MediaInfo:
     source = tmp_path / "source.mp4"
-    source.write_bytes(b"vf-cut synthetic media")
+    source.write_bytes(b"vf_decup synthetic media")
     duration_sec = total_frames * fps_den / fps_num
     return models.MediaInfo(
         path=str(source),

@@ -127,7 +127,7 @@ _REGISTERED_DLL_DIRS: set[str] = set()
 def _translate_core_error(
     exc: CoreMediaError, *, stage: str = ""
 ) -> MediaError:
-    """Map a ``vf_core`` media error onto the vf-cut public type."""
+    """Map a ``vf_core`` media error onto the vf_decup public type."""
     code = getattr(exc, "code", "media_error")
     if code in {"ffmpeg_failed", "ffmpeg_start_failed"}:
         code = "media_error"
@@ -213,7 +213,7 @@ def _run(
 
 
 def _ffmpeg_timeout(duration_sec: float | None) -> int:
-    raw = os.environ.get("VF_CUT_FFMPEG_TIMEOUT", "")
+    raw = os.environ.get("VF_DECUP_FFMPEG_TIMEOUT", "")
     if raw:
         try:
             configured = int(raw)
@@ -752,7 +752,7 @@ def probe_gap_visual_motion(
     frames: list[np.ndarray] = []
     try:
         ffmpeg = find_ffmpeg()
-        with tempfile.TemporaryDirectory(prefix="vf-cut-gap-") as temp:
+        with tempfile.TemporaryDirectory(prefix="vf_decup-gap-") as temp:
             for index, fraction in enumerate(
                 np.linspace(0.15, 0.85, sample_count)
             ):

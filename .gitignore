@@ -13,10 +13,10 @@ htmlcov/
 
 # Runtime / testes locais
 .vf_decup_test/
-vf-cut/work/
-vf-cut/out/
-vf-cut/render/
-vf-cut/exports/
+vf_decup/work/
+vf_decup/out/
+vf_decup/render/
+vf_decup/exports/
 TesteRapido/
 
 # Segredos / editores

@@ -147,7 +147,7 @@ def build_edited_transcript(
             last_sentence_end = sentence_end
 
     transcript = EditedTranscript(
-        origin="vf_cut",
+        origin="vf_decup",
         language=language,
         source_video=str(Path(plan.source_path).resolve()),
         edited_video=edited_video,
@@ -214,7 +214,7 @@ def build_source_transcript(
             )
         )
     return EditedTranscript(
-        origin="vf_cut",
+        origin="vf_decup",
         language=language,
         source_video=str(Path(plan.source_path).resolve()),
         fps_num=plan.media.fps_num,

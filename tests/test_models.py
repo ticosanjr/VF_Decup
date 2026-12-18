@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from vf_cut import models
+from vf_decup import models
 
 
 def _media(

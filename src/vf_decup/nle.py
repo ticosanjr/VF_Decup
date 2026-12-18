@@ -1,4 +1,4 @@
-"""Kdenlive writer for vf-cut plans (the only supported NLE target)."""
+"""Kdenlive writer for vf_decup plans (the only supported NLE target)."""
 
 from __future__ import annotations
 

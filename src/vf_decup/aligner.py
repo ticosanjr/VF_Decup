@@ -1,4 +1,4 @@
-"""Global MMS-300M phonetic alignment for vf-cut v6.0."""
+"""Global MMS-300M phonetic alignment for vf_decup v6.0."""
 
 from __future__ import annotations
 

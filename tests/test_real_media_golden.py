@@ -24,8 +24,8 @@ from vf_core.envelope import BaseTimeline
 from vf_core.kdenlive import validate_kdenlive_file
 from vf_core.melt import find_melt
 
-from vf_cut import mcp_server, models
-from vf_cut.media import probe_media
+from vf_decup import mcp_server, models
+from vf_decup.media import probe_media
 
 VRAM_LIMIT_BYTES = int(10.5 * 1024**3)
 _MEDIA_SUFFIXES = {
@@ -89,7 +89,7 @@ def _run_ffmpeg(args: list[str]) -> None:
     if ffmpeg is None:
         pytest.fail(
             "FFmpeg nao encontrado para gerar a midia golden sintetica. "
-            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> ou instale o FFmpeg."
+            "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4> ou instale o FFmpeg."
         )
     try:
         subprocess.run(
@@ -102,7 +102,7 @@ def _run_ffmpeg(args: list[str]) -> None:
         pytest.fail(
             "Falha ao gerar a midia golden sintetica via FFmpeg/flite: "
             f"{exc.stderr.strip() or exc}. "
-            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> para usar uma midia real."
+            "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4> para usar uma midia real."
         )
 
 
@@ -135,12 +135,12 @@ def _generate_synthetic_video(output_path: Path) -> Path:
     if ffmpeg is None or not _ffmpeg_has_flite():
         pytest.fail(
             "FFmpeg sem o filtro flite para gerar fala sintetica e "
-            "VF_CUT_GOLDEN_VIDEO nao definido. "
-            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg "
+            "VF_DECUP_GOLDEN_VIDEO nao definido. "
+            "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg "
             "compilado com libflite."
         )
     with tempfile.TemporaryDirectory(
-        prefix="vf-cut-golden-",
+        prefix="vf_decup-golden-",
         dir=str(output_path.parent),
     ) as temp_dir:
         temp = Path(temp_dir)
@@ -222,7 +222,7 @@ def _generate_synthetic_video(output_path: Path) -> Path:
     if not output_path.is_file() or output_path.stat().st_size <= 0:
         pytest.fail(
             "Midia golden sintetica nao foi gerada. "
-            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4>."
+            "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>."
         )
     return output_path.resolve()
 
@@ -231,7 +231,7 @@ def _resolve_golden_media(
     tmp_path: Path,
     request: pytest.FixtureRequest,
 ) -> tuple[Path, str]:
-    env_value = os.environ.get("VF_CUT_GOLDEN_VIDEO", "").strip()
+    env_value = os.environ.get("VF_DECUP_GOLDEN_VIDEO", "").strip()
     markexpr = str(getattr(request.config.option, "markexpr", "") or "")
     normalized = markexpr.replace(" ", "")
     explicitly_selected = (
@@ -241,8 +241,8 @@ def _resolve_golden_media(
         candidate = Path(env_value).expanduser()
         if not candidate.is_file():
             message = (
-                f"VF_CUT_GOLDEN_VIDEO aponta para arquivo inexistente: "
-                f"{candidate}. Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4>."
+                f"VF_DECUP_GOLDEN_VIDEO aponta para arquivo inexistente: "
+                f"{candidate}. Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>."
             )
             if explicitly_selected:
                 pytest.fail(message)
@@ -252,7 +252,7 @@ def _resolve_golden_media(
     if not explicitly_selected:
         pytest.skip(
             "Golden real_media e opt-in: rode `uv run pytest -m real_media -s` "
-            "ou defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4>."
+            "ou defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>."
         )
 
     if _ffmpeg_has_flite():
@@ -265,7 +265,7 @@ def _resolve_golden_media(
         return sample, "TesteRapido"
     pytest.fail(
         "FFmpeg sem filtro flite e nenhuma amostra em TesteRapido/. "
-        "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg com "
+        "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg com "
         "libflite para gerar a fala sintetica do golden smoke."
     )
 
@@ -321,10 +321,10 @@ def test_real_media_golden_smoke(
     if torch is not None and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
 
-    language = os.environ.get("VF_CUT_GOLDEN_LANGUAGE") or (
+    language = os.environ.get("VF_DECUP_GOLDEN_LANGUAGE") or (
         "en" if source_kind == "flite" else "pt"
     )
-    model_size = os.environ.get("VF_CUT_GOLDEN_MODEL") or "large-v3"
+    model_size = os.environ.get("VF_DECUP_GOLDEN_MODEL") or "large-v3"
     analyze_started = time.perf_counter()
     analyzed = _invoke(
         mcp_server.cut_analyze,

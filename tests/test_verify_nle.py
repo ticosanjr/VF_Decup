@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from vf_core.envelope import BaseTimeline
 
-from vf_cut import models, nle, planner, verify
+from vf_decup import models, nle, planner, verify
 
 
 def _media(
@@ -20,7 +20,7 @@ def _media(
 ) -> models.MediaInfo:
     source = tmp_path / "source.mp4"
     source.parent.mkdir(parents=True, exist_ok=True)
-    source.write_bytes(b"vf-cut verify/nle fixture")
+    source.write_bytes(b"vf_decup verify/nle fixture")
     duration_sec = total_frames * fps_den / fps_num
     return models.MediaInfo(
         path=str(source),

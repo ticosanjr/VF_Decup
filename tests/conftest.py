@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from vf_cut import models
+from vf_decup import models
 
 
 @pytest.fixture
@@ -50,7 +50,7 @@ def make_wav_16k(tmp_path: Path) -> Callable[..., Path]:
 def synthetic_media(tmp_path: Path) -> models.MediaInfo:
     """Build a deterministic synthetic MediaInfo backed by a dummy file."""
     source = tmp_path / "synthetic_source.mp4"
-    source.write_bytes(b"vf-cut synthetic media fixture")
+    source.write_bytes(b"vf_decup synthetic media fixture")
     return models.MediaInfo(
         path=str(source),
         duration_sec=300 * 1001 / 30000,

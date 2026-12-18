@@ -16,9 +16,9 @@ if /I "%MODE%"=="test" goto :test
 if /I "%MODE%"=="testar" goto :test
 if /I "%MODE%"=="menu" goto :menu
 
-echo Uso: vf-cut.bat [install ^| prepare ^<pasta^> ^| test ^<pasta^> ^| menu]
+echo Uso: vf_decup.bat [install ^| prepare ^<pasta^> ^| test ^<pasta^> ^| menu]
 echo.
-echo   install              Instala/atualiza uv, FFmpeg e vf-cut com extra align
+echo   install              Instala/atualiza uv, FFmpeg e vf_decup com extra align
 echo   prepare ^<pasta^>      Prepara a pasta de edicao para o MCP e /testarVFDecup
 echo   test ^<pasta^>         Roda o teste local e valida a pasta preparada
 echo   menu                 Abre o menu interativo (padrao)
@@ -26,9 +26,9 @@ exit /b 2
 
 :menu
 echo ==================================================
-echo  vf-cut v6.0.0 - Word-Atomic / MCP / teste completo
+echo  vf_decup v6.0.0 - Word-Atomic / MCP / teste completo
 echo ==================================================
-echo  1) Instalar ou atualizar o vf-cut (uv + FFmpeg + align)
+echo  1) Instalar ou atualizar o vf_decup (uv + FFmpeg + align)
 echo  2) Preparar pasta de edicao para o MCP (/testarVFDecup)
 echo  3) Teste completo local (pytest + health + pasta)
 echo  4) Sair
@@ -94,20 +94,20 @@ call :ensure_uv
 if errorlevel 1 exit /b 1
 call :ensure_ffmpeg
 if errorlevel 1 exit /b 1
-echo [install] Sincronizando vf-cut v6.0.0 com extra align (torch + torchaudio/MMS-300M)...
+echo [install] Sincronizando vf_decup v6.0.0 com extra align (torch + torchaudio/MMS-300M)...
 uv sync --project "%ROOT%" --extra align
 if errorlevel 1 (
     echo ERRO: uv sync falhou.
     exit /b 1
 )
-uv run --project "%ROOT%" --extra align vf-cut --version
+uv run --project "%ROOT%" --extra align vf_decup --version
 if errorlevel 1 (
-    echo ERRO: vf-cut nao respondeu ao --version.
+    echo ERRO: vf_decup nao respondeu ao --version.
     exit /b 1
 )
-uv run --project "%ROOT%" --extra align vf-cut-mcp --check >nul
+uv run --project "%ROOT%" --extra align vf_decup-mcp --check >nul
 if errorlevel 1 (
-    echo ERRO: vf-cut-mcp --check falhou.
+    echo ERRO: vf_decup-mcp --check falhou.
     exit /b 1
 )
 exit /b 0
@@ -117,7 +117,7 @@ call :do_install
 if errorlevel 1 goto :fail
 echo.
 echo Instalacao concluida. Para preparar uma pasta de edicao:
-echo   vf-cut.bat prepare "C:\Caminho\Da\Sua\Pasta"
+echo   vf_decup.bat prepare "C:\Caminho\Da\Sua\Pasta"
 if /I "%MODE%"=="menu" goto :menu
 pause
 exit /b 0
@@ -131,8 +131,8 @@ if not defined TARGET (
 )
 call :do_install
 if errorlevel 1 goto :fail
-echo [prepare] Registrando MCP vf-cut e comando /testarVFDecup em "%TARGET%"...
-uv run --project "%ROOT%" --extra align python -m vf_cut.setup_local "%TARGET%" --create
+echo [prepare] Registrando MCP vf_decup e comando /testarVFDecup em "%TARGET%"...
+uv run --project "%ROOT%" --extra align python -m vf_decup.setup_local "%TARGET%" --create
 if errorlevel 1 (
     echo ERRO: falha ao preparar a pasta para o MCP.
     goto :fail
@@ -151,16 +151,16 @@ exit /b 0
 set "TARGET=%~2"
 call :do_install
 if errorlevel 1 goto :fail
-echo [test] Rodando suite de testes do vf-cut v6.0.0...
+echo [test] Rodando suite de testes do vf_decup v6.0.0...
 uv run --project "%ROOT%" pytest -q
 if errorlevel 1 (
     echo ERRO: a suite de testes falhou.
     goto :fail
 )
 echo [test] Validando health local (sem probe pesado de modelo)...
-uv run --project "%ROOT%" --extra align vf-cut health --no-probe-aligner
+uv run --project "%ROOT%" --extra align vf_decup health --no-probe-aligner
 if errorlevel 1 (
-    echo ERRO: vf-cut health retornou falha.
+    echo ERRO: vf_decup health retornou falha.
     goto :fail
 )
 if defined TARGET (

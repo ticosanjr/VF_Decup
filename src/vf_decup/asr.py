@@ -1,4 +1,4 @@
-"""Batched Whisper transcription with VAD macro-chunks for vf-cut v6.0."""
+"""Batched Whisper transcription with VAD macro-chunks for vf_decup v6.0."""
 
 from __future__ import annotations
 

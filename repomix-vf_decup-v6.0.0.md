@@ -35,7 +35,7 @@ The content is organized as follows:
 - Files are sorted by Git change count (files with more changes are at the bottom)
 
 # User Provided Header
-# vf-cut — repomix vf-cut v6.0.0 (pacote completo: src + tests + docs + vendor/vf-core)
+# vf_decup — repomix vf_decup v6.0.0 (pacote completo: src + tests + docs + vendor/vf-core)
 
 # Directory Structure
 ````
@@ -43,7 +43,7 @@ The content is organized as follows:
   commands/
     testarVFDecup.md
 src/
-  vf_cut/
+  vf_decup/
     __init__.py
     acoustic.py
     aligner.py
@@ -69,919 +69,25 @@ tests/
   test_real_media_golden.py
   test_verify_nle.py
 AGENTS.md
-instalar_vf_cut.bat
-preparar_pasta_vf_cut.bat
+instalar_vf_decup.bat
+preparar_pasta_vf_decup.bat
 pyproject.toml
 README.md
-vf-cut.bat
+vf_decup.bat
 ````
 
 # Files
 
-## File: src/vf_cut/phonetics.py
+## File: src/vf_decup/__init__.py
 ````python
-"""Technical PT-BR/EN/IT phonetic normalization for MMS-300M alignment."""
-
-from __future__ import annotations
-
-import re
-import unicodedata
-
-_PT_DIGITS = (
-    "zero",
-    "um",
-    "dois",
-    "tres",
-    "quatro",
-    "cinco",
-    "seis",
-    "sete",
-    "oito",
-    "nove",
-    "dez",
-    "onze",
-    "doze",
-    "treze",
-    "quatorze",
-    "quinze",
-    "dezesseis",
-    "dezessete",
-    "dezoito",
-    "dezenove",
-)
-_PT_TENS = {
-    2: "vinte",
-    3: "trinta",
-    4: "quarenta",
-    5: "cinquenta",
-    6: "sessenta",
-    7: "setenta",
-    8: "oitenta",
-    9: "noventa",
-}
-_PT_HUNDREDS = {
-    1: "cento",
-    2: "duzentos",
-    3: "trezentos",
-    4: "quatrocentos",
-    5: "quinhentos",
-    6: "seiscentos",
-    7: "setecentos",
-    8: "oitocentos",
-    9: "novecentos",
-}
-
-_EN_DIGITS = (
-    "zero",
-    "one",
-    "two",
-    "three",
-    "four",
-    "five",
-    "six",
-    "seven",
-    "eight",
-    "nine",
-    "ten",
-    "eleven",
-    "twelve",
-    "thirteen",
-    "fourteen",
-    "fifteen",
-    "sixteen",
-    "seventeen",
-    "eighteen",
-    "nineteen",
-)
-_EN_TENS = {
-    2: "twenty",
-    3: "thirty",
-    4: "forty",
-    5: "fifty",
-    6: "sixty",
-    7: "seventy",
-    8: "eighty",
-    9: "ninety",
-}
-
-_IT_DIGITS = (
-    "zero",
-    "uno",
-    "due",
-    "tre",
-    "quattro",
-    "cinque",
-    "sei",
-    "sette",
-    "otto",
-    "nove",
-    "dieci",
-    "undici",
-    "dodici",
-    "tredici",
-    "quattordici",
-    "quindici",
-    "sedici",
-    "diciassette",
-    "diciotto",
-    "diciannove",
-)
-_IT_TENS = {
-    2: "venti",
-    3: "trenta",
-    4: "quaranta",
-    5: "cinquanta",
-    6: "sessanta",
-    7: "settanta",
-    8: "ottanta",
-    9: "novanta",
-}
-
-_LETTER_NAMES_PT = {
-    "a": "a",
-    "b": "be",
-    "c": "ce",
-    "d": "de",
-    "e": "e",
-    "f": "efe",
-    "g": "ge",
-    "h": "aga",
-    "i": "i",
-    "j": "jota",
-    "k": "ca",
-    "l": "ele",
-    "m": "eme",
-    "n": "ene",
-    "o": "o",
-    "p": "pe",
-    "q": "que",
-    "r": "erre",
-    "s": "esse",
-    "t": "te",
-    "u": "u",
-    "v": "ve",
-    "w": "dabliu",
-    "x": "xis",
-    "y": "ipsilon",
-    "z": "ze",
-}
-_ACRONYMS = {
-    "MCP": "eme ce pe",
-    "API": "a pe i",
-    "LLM": "ele ele eme",
-    "OBS": "o be esse",
-    "SQL": "esse que ele",
-    "CPU": "ce pe u",
-    "GPU": "ge pe u",
-    "CLI": "ce ele i",
-    "SDK": "esse de ca",
-    "FPS": "efe pe esse",
-    "CSV": "ce esse ve",
-    "PDF": "pe de efe",
-    "HTML": "aga te eme ele",
-    "CSS": "ce esse esse",
-    "IA": "i a",
-    "AI": "ei ai",
-    "URL": "u erre ele",
-    "VRAM": "ve ram",
-    "JSON": "djeison",
-    "CUDA": "cuda",
-    "NLE": "ene ele e",
-    "XML": "xis eme ele",
-    "MP4": "eme pe quatro",
-    "WAV": "dabliu a ve",
-}
-
-_MONEY_BRL_RE = re.compile(r"R\$\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
-_MONEY_EUR_RE = re.compile(r"€\s*(\d+(?:\.\d+)?)")
-_MONEY_USD_RE = re.compile(r"\$\s*(\d+(?:\.\d+)?)")
-_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-_VERSION_RE = re.compile(r"\b[vV](\d+(?:\.\d+)+)\b")
-_DECIMAL_RE = re.compile(r"(?<![\w.])(\d+\.\d+)(?![\w.])")
-_ACRONYM_RE = re.compile(r"\b[A-Z]{2,}[0-9]*\b")
-_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ]+(?:'[A-Za-zÀ-ÿ]+)*|[0-9]+")
-
-
-def _below_1000_pt(value: int) -> str:
-    if value < 20:
-        return _PT_DIGITS[value]
-    if value < 100:
-        ten, unit = divmod(value, 10)
-        if unit == 0:
-            return _PT_TENS[ten]
-        return f"{_PT_TENS[ten]} e {_PT_DIGITS[unit]}"
-    hundred, remainder = divmod(value, 100)
-    if hundred == 1:
-        if remainder == 0:
-            return "cem"
-        return f"cento e {_below_1000_pt(remainder)}"
-    prefix = _PT_HUNDREDS[hundred]
-    if remainder == 0:
-        return prefix
-    return f"{prefix} e {_below_1000_pt(remainder)}"
-
-
-def _number_pt(value: int) -> str:
-    if value < 1000:
-        return _below_1000_pt(value)
-    thousands, remainder = divmod(value, 1000)
-    prefix = "mil" if thousands == 1 else f"{_below_1000_pt(thousands)} mil"
-    if remainder == 0:
-        return prefix
-    separator = " e " if remainder < 100 or remainder % 100 == 0 else " "
-    return f"{prefix}{separator}{_below_1000_pt(remainder)}"
-
-
-def _below_1000_en(value: int) -> str:
-    if value < 20:
-        return _EN_DIGITS[value]
-    if value < 100:
-        ten, unit = divmod(value, 10)
-        if unit == 0:
-            return _EN_TENS[ten]
-        return f"{_EN_TENS[ten]} {_EN_DIGITS[unit]}"
-    hundred, remainder = divmod(value, 100)
-    prefix = f"{_EN_DIGITS[hundred]} hundred"
-    if remainder == 0:
-        return prefix
-    return f"{prefix} {_below_1000_en(remainder)}"
-
-
-def _number_en(value: int) -> str:
-    if value < 1000:
-        return _below_1000_en(value)
-    thousands, remainder = divmod(value, 1000)
-    prefix = (
-        "one thousand"
-        if thousands == 1
-        else f"{_below_1000_en(thousands)} thousand"
-    )
-    if remainder == 0:
-        return prefix
-    return f"{prefix} {_below_1000_en(remainder)}"
-
-
-def _below_1000_it(value: int) -> str:
-    if value < 20:
-        return _IT_DIGITS[value]
-    if value < 100:
-        ten, unit = divmod(value, 10)
-        prefix = _IT_TENS[ten]
-        if unit == 0:
-            return prefix
-        if unit in (1, 8):
-            prefix = prefix[:-1]
-        return prefix + _IT_DIGITS[unit]
-    hundred, remainder = divmod(value, 100)
-    prefix = "cento" if hundred == 1 else _IT_DIGITS[hundred] + "cento"
-    if remainder == 0:
-        return prefix
-    return prefix + _below_1000_it(remainder)
-
-
-def _number_it(value: int) -> str:
-    if value < 1000:
-        return _below_1000_it(value)
-    thousands, remainder = divmod(value, 1000)
-    prefix = "mille" if thousands == 1 else f"{_below_1000_it(thousands)}mila"
-    if remainder == 0:
-        return prefix
-    return prefix + _below_1000_it(remainder)
-
-
-def _language_code(language: str) -> str:
-    code = (language or "pt").strip().lower()[:2]
-    return code if code in {"pt", "en", "it"} else "pt"
-
-
-def _number_words(value: int, language: str) -> str:
-    code = _language_code(language)
-    if code == "en":
-        return _number_en(value)
-    if code == "it":
-        return _number_it(value)
-    return _number_pt(value)
-
-
-def _single_digit_word(digit: str, language: str) -> str:
-    return _number_words(int(digit), language)
-
-
-def _integer_words(raw: str, language: str) -> str:
-    code = _language_code(language)
-    digits = raw.strip() or "0"
-    if len(digits) > 4 or int(digits) > 9999:
-        return " ".join(_single_digit_word(character, code) for character in digits)
-    return _number_words(int(digits), code)
-
-
-def _decimal_words(raw: str, language: str) -> str:
-    code = _language_code(language)
-    whole, fraction = raw.split(".", 1)
-    whole_words = _integer_words(whole, code)
-    fraction_words = " ".join(
-        _single_digit_word(character, code) for character in fraction
-    )
-    separator = {"pt": "ponto", "en": "point", "it": "punto"}[code]
-    return f"{whole_words} {separator} {fraction_words}"
-
-
-def _number_phrase(raw: str, language: str) -> str:
-    if "." in raw:
-        return _decimal_words(raw, language)
-    return _integer_words(raw, language)
-
-
-def _replace_currency(text: str, language: str) -> str:
-    replacements = (
-        (_MONEY_BRL_RE, "reais"),
-        (_MONEY_EUR_RE, "euros"),
-        (_MONEY_USD_RE, "dolares"),
-    )
-    for pattern, label in replacements:
-        def replace(match: re.Match[str], suffix: str = label) -> str:
-            return f"{_number_phrase(match.group(1), language)} {suffix}"
-
-        text = pattern.sub(replace, text)
-    return text
-
-
-def _replace_acronyms(text: str) -> str:
-    def expand(match: re.Match[str]) -> str:
-        token = match.group(0)
-        mapped = _ACRONYMS.get(token)
-        if mapped is not None:
-            return mapped
-        parts: list[str] = []
-        for character in token:
-            if character.isdigit():
-                parts.append(_single_digit_word(character, "pt"))
-            else:
-                parts.append(
-                    _LETTER_NAMES_PT.get(character.lower(), character.lower())
-                )
-        return " ".join(parts)
-
-    return _ACRONYM_RE.sub(expand, text)
-
-
-def normalize_word_for_mms(text: str, language: str = "pt") -> str:
-    """Normalize technical text into MMS_FA's lowercase ASCII phonetic words.
-
-    Expands numbers (0..9999), decimals, versions, percentages, currencies and
-    technical acronyms, folds diacritics and keeps only ``[a-z']`` words
-    separated by single spaces. Pure punctuation returns an empty string.
-    """
-    code = _language_code(language)
-    raw = str(text or "").replace("’", "'").replace("‘", "'")
-    if not raw.strip():
-        return ""
-
-    raw = _replace_currency(raw, code)
-    raw = _PERCENT_RE.sub(
-        lambda match: f"{_number_phrase(match.group(1), code)} por cento",
-        raw,
-    )
-    raw = _VERSION_RE.sub(
-        lambda match: f"ve {_decimal_words(match.group(1), code)}",
-        raw,
-    )
-    raw = _DECIMAL_RE.sub(
-        lambda match: _decimal_words(match.group(1), code),
-        raw,
-    )
-    raw = _replace_acronyms(raw)
-
-    words: list[str] = []
-    for token in _TOKEN_RE.findall(raw):
-        if token.isdigit():
-            words.append(_integer_words(token, code))
-            continue
-        folded = unicodedata.normalize("NFKD", token.casefold())
-        cleaned = "".join(
-            character
-            for character in folded
-            if not unicodedata.combining(character)
-        )
-        cleaned = re.sub(r"[^a-z']+", "", cleaned)
-        if cleaned:
-            words.append(cleaned)
-    return " ".join(" ".join(words).split())
-````
-
-## File: tests/test_real_media_golden.py
-````python
-"""Opt-in golden smoke against real speech media and real ASR/MMS models."""
-
-from __future__ import annotations
-
-import asyncio
-import inspect
-import os
-import re
-import shutil
-import subprocess
-import tempfile
-import time
-import wave
-from pathlib import Path
-from typing import Any
-
-import pytest
-from vf_core.contracts import (
-    AudioEnvelope,
-    EditedTranscript,
-    JobState,
-)
-from vf_core.envelope import BaseTimeline
-from vf_core.kdenlive import validate_kdenlive_file
-from vf_core.melt import find_melt
-
-from vf_cut import mcp_server, models
-from vf_cut.media import probe_media
-
-VRAM_LIMIT_BYTES = int(10.5 * 1024**3)
-_MEDIA_SUFFIXES = {
-    ".mp4",
-    ".mkv",
-    ".mov",
-    ".webm",
-    ".m4v",
-    ".wav",
-    ".mp3",
-    ".m4a",
-}
-_SYNTHETIC_PAUSES_SEC = (0.8, 1.5)
-
-
-def _invoke(tool: Any, **kwargs: Any) -> dict[str, Any]:
-    fn = getattr(tool, "fn", tool)
-    result = fn(**kwargs)
-    if inspect.isawaitable(result):
-        result = asyncio.run(result)
-    assert isinstance(result, dict)
-    return result
-
-
-def _find_teste_rapido_media() -> Path | None:
-    candidates: list[Path] = []
-    repo_root = Path(__file__).resolve().parents[1]
-    for base in (Path.cwd() / "TesteRapido", repo_root / "TesteRapido"):
-        if not base.is_dir():
-            continue
-        candidates.extend(
-            sorted(
-                path
-                for path in base.rglob("*")
-                if path.is_file() and path.suffix.casefold() in _MEDIA_SUFFIXES
-            )
-        )
-        if candidates:
-            return candidates[0].resolve()
-    return None
-
-
-def _ffmpeg_has_flite() -> bool:
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        return False
-    try:
-        completed = subprocess.run(
-            [ffmpeg, "-hide_banner", "-filters"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return False
-    return re.search(r"(?m)^\s*[A-Z.]+\s+flite\s+", completed.stdout) is not None
-
-
-def _run_ffmpeg(args: list[str]) -> None:
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        pytest.fail(
-            "FFmpeg nao encontrado para gerar a midia golden sintetica. "
-            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> ou instale o FFmpeg."
-        )
-    try:
-        subprocess.run(
-            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *args],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except subprocess.CalledProcessError as exc:
-        pytest.fail(
-            "Falha ao gerar a midia golden sintetica via FFmpeg/flite: "
-            f"{exc.stderr.strip() or exc}. "
-            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> para usar uma midia real."
-        )
-
-
-def _write_silence_wav(path: Path, seconds: float, *, rate: int = 48000) -> None:
-    frames = int(round(seconds * rate))
-    with wave.open(str(path), "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(2)
-        handle.setframerate(rate)
-        handle.writeframes(b"\x00\x00" * frames)
-
-
-def _read_wav_pcm(path: Path) -> tuple[bytes, int]:
-    with wave.open(str(path), "rb") as handle:
-        channels = handle.getnchannels()
-        width = handle.getsampwidth()
-        rate = handle.getframerate()
-        frames = handle.readframes(handle.getnframes())
-    if channels != 1 or width != 2 or rate != 48000:
-        pytest.fail(
-            "WAV sintetico do golden precisa ser mono 16-bit 48 kHz "
-            f"(got channels={channels}, width={width}, rate={rate})."
-        )
-    return frames, rate
-
-
-def _generate_synthetic_video(output_path: Path) -> Path:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None or not _ffmpeg_has_flite():
-        pytest.fail(
-            "FFmpeg sem o filtro flite para gerar fala sintetica e "
-            "VF_CUT_GOLDEN_VIDEO nao definido. "
-            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg "
-            "compilado com libflite."
-        )
-    with tempfile.TemporaryDirectory(
-        prefix="vf-cut-golden-",
-        dir=str(output_path.parent),
-    ) as temp_dir:
-        temp = Path(temp_dir)
-        speech_one = temp / "speech1.wav"
-        speech_two = temp / "speech2.wav"
-        _run_ffmpeg(
-            [
-                "-f",
-                "lavfi",
-                "-i",
-                "flite=text='Golden media validation begins now.':voice=slt",
-                "-ar",
-                "48000",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                str(speech_one),
-            ]
-        )
-        _run_ffmpeg(
-            [
-                "-f",
-                "lavfi",
-                "-i",
-                "flite=text='Second phrase confirms alignment end.':voice=slt",
-                "-ar",
-                "48000",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                str(speech_two),
-            ]
-        )
-        silence_short = temp / "silence_short.wav"
-        silence_long = temp / "silence_long.wav"
-        _write_silence_wav(silence_short, _SYNTHETIC_PAUSES_SEC[0])
-        _write_silence_wav(silence_long, _SYNTHETIC_PAUSES_SEC[1])
-        one, rate = _read_wav_pcm(speech_one)
-        two, _rate_two = _read_wav_pcm(speech_two)
-        short, _short_rate = _read_wav_pcm(silence_short)
-        long, _long_rate = _read_wav_pcm(silence_long)
-        combined = temp / "combined.wav"
-        with wave.open(str(combined), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(rate)
-            handle.writeframes(one + short + two + long)
-        duration_sec = (len(one) + len(short) + len(two) + len(long)) / (
-            2 * rate
-        )
-        _run_ffmpeg(
-            [
-                "-f",
-                "lavfi",
-                "-i",
-                f"color=c=black:s=320x180:r=30:d={duration_sec:.3f}",
-                "-i",
-                str(combined),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "96k",
-                "-shortest",
-                str(output_path),
-            ]
-        )
-    if not output_path.is_file() or output_path.stat().st_size <= 0:
-        pytest.fail(
-            "Midia golden sintetica nao foi gerada. "
-            "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4>."
-        )
-    return output_path.resolve()
-
-
-def _resolve_golden_media(
-    tmp_path: Path,
-    request: pytest.FixtureRequest,
-) -> tuple[Path, str]:
-    env_value = os.environ.get("VF_CUT_GOLDEN_VIDEO", "").strip()
-    markexpr = str(getattr(request.config.option, "markexpr", "") or "")
-    normalized = markexpr.replace(" ", "")
-    explicitly_selected = (
-        "real_media" in normalized and "notreal_media" not in normalized
-    )
-    if env_value:
-        candidate = Path(env_value).expanduser()
-        if not candidate.is_file():
-            message = (
-                f"VF_CUT_GOLDEN_VIDEO aponta para arquivo inexistente: "
-                f"{candidate}. Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4>."
-            )
-            if explicitly_selected:
-                pytest.fail(message)
-            pytest.skip(message)
-        return candidate.resolve(), "env"
-
-    if not explicitly_selected:
-        pytest.skip(
-            "Golden real_media e opt-in: rode `uv run pytest -m real_media -s` "
-            "ou defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4>."
-        )
-
-    if _ffmpeg_has_flite():
-        return (
-            _generate_synthetic_video(tmp_path / "golden_synthetic.mp4"),
-            "flite",
-        )
-    sample = _find_teste_rapido_media()
-    if sample is not None:
-        return sample, "TesteRapido"
-    pytest.fail(
-        "FFmpeg sem filtro flite e nenhuma amostra em TesteRapido/. "
-        "Defina VF_CUT_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg com "
-        "libflite para gerar a fala sintetica do golden smoke."
-    )
-
-
-def _validate_state_artifacts(state_dir: Path) -> int:
-    assert state_dir.is_dir(), f"_dados/state ausente: {state_dir}"
-    validators: dict[str, Any] = {
-        "_job_state.json": JobState,
-        "_base_timeline.json": BaseTimeline,
-        "_edited_transcript.json": EditedTranscript,
-        "_source_transcript.json": EditedTranscript,
-        "_audio_envelope.json": AudioEnvelope,
-    }
-    validated = 0
-    for suffix, model_type in validators.items():
-        matches = sorted(state_dir.glob(f"*{suffix}"))
-        assert len(matches) == 1, (
-            f"artefato vf_core esperado {suffix} em {state_dir}: {matches}"
-        )
-        model_type.model_validate_json(
-            matches[0].read_text(encoding="utf-8-sig")
-        )
-        validated += 1
-    return validated
-
-
-@pytest.mark.real_media
-def test_real_media_golden_smoke(
-    tmp_path: Path,
-    request: pytest.FixtureRequest,
-) -> None:
-    media_path, source_kind = _resolve_golden_media(tmp_path, request)
-    work = tmp_path / "golden_work"
-    output = tmp_path / "golden_output"
-    print(
-        f"\n[real_media] fonte={source_kind} midia={media_path}"
-    )
-
-    health_started = time.perf_counter()
-    health = _invoke(mcp_server.cut_health, work_dir=str(work))
-    health_elapsed = time.perf_counter() - health_started
-    assert health.get("ok") is True, health
-    assert health.get("vad_ok") is True, health
-    aligner_info = health.get("aligner")
-    assert isinstance(aligner_info, dict), health
-    assert aligner_info.get("forward_ok") is True, aligner_info
-    print(f"[real_media] health={health_elapsed:.3f}s")
-
-    try:
-        import torch
-    except ImportError:
-        torch = None
-    if torch is not None and torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
-
-    language = os.environ.get("VF_CUT_GOLDEN_LANGUAGE") or (
-        "en" if source_kind == "flite" else "pt"
-    )
-    model_size = os.environ.get("VF_CUT_GOLDEN_MODEL") or "large-v3"
-    analyze_started = time.perf_counter()
-    analyzed = _invoke(
-        mcp_server.cut_analyze,
-        video_path=str(media_path),
-        work_dir=str(work),
-        language=language,
-        model_size=model_size,
-    )
-    analyze_elapsed = time.perf_counter() - analyze_started
-    assert analyzed.get("ok") is True, analyzed
-    device_used = str(analyzed.get("device_used") or "").strip()
-    assert device_used, analyzed
-    peak_vram_gib: float | None = None
-    if torch is not None and torch.cuda.is_available():
-        peak_bytes = int(torch.cuda.max_memory_allocated())
-        peak_vram_gib = peak_bytes / (1024**3)
-        assert peak_bytes < VRAM_LIMIT_BYTES, (
-            f"Pico de VRAM {peak_vram_gib:.2f} GiB >= limite 10.5 GiB"
-        )
-    print(
-        f"[real_media] analyze={analyze_elapsed:.3f}s device={device_used} "
-        f"peak_vram={peak_vram_gib if peak_vram_gib is not None else 'n/a'}"
-    )
-
-    compact = _invoke(
-        mcp_server.cut_transcript,
-        work_dir=str(work),
-        compact=True,
-    )
-    assert compact.get("ok") is True, compact
-    assert compact.get("read_progress", {}).get("complete") is True, compact
-    assert compact.get("clips"), compact
-
-    plan_started = time.perf_counter()
-    planned = _invoke(
-        mcp_server.cut_plan,
-        work_dir=str(work),
-        word_gap_ms=40,
-        sentence_gap_ms=110,
-        min_cut_silence_ms=180,
-        verify_audio=True,
-    )
-    plan_elapsed = time.perf_counter() - plan_started
-    assert planned.get("ok") is True, planned
-    assert planned.get("verify_passed") is True, planned
-    verify_summary = planned.get("verify_summary")
-    assert isinstance(verify_summary, dict), planned
-    dead_count = int(verify_summary.get("dead_silences_count", -1))
-    assert dead_count == 0, verify_summary
-    plan = models.CutPlan.model_validate_json(
-        (work / "cut_plan.json").read_text(encoding="utf-8-sig")
-    )
-    print(
-        f"[real_media] plan={plan_elapsed:.3f}s "
-        f"edited={plan.edited_duration_sec:.3f}s "
-        f"segments={len(plan.segments)} dead_silences={dead_count}"
-    )
-
-    export_started = time.perf_counter()
-    exported = _invoke(
-        mcp_server.cut_export,
-        work_dir=str(work),
-        output_dir=str(output),
-        targets=["kdenlive"],
-    )
-    export_elapsed = time.perf_counter() - export_started
-    assert exported.get("ok") is True, exported
-    kdenlive_path = Path(str(exported.get("kdenlive_final_path") or ""))
-    assert kdenlive_path.is_file(), exported
-    kdenlive_report = validate_kdenlive_file(kdenlive_path)
-    assert int(kdenlive_report.get("video_clips", 0)) >= 1
-    state_dir = output / "_dados" / "state"
-    validated_artifacts = _validate_state_artifacts(state_dir)
-    assert validated_artifacts == 5
-    print(
-        f"[real_media] export={export_elapsed:.3f}s "
-        f"kdenlive={kdenlive_path.name} vf_core_artifacts={validated_artifacts}"
-    )
-
-    if find_melt() is not None:
-        melt_started = time.perf_counter()
-        preview = _invoke(
-            mcp_server.cut_export,
-            work_dir=str(work),
-            output_dir=str(output),
-            targets=["preview"],
-        )
-        melt_elapsed = time.perf_counter() - melt_started
-        assert preview.get("ok") is True, preview
-        preview_item = next(
-            (
-                item
-                for item in preview.get("outputs", [])
-                if isinstance(item, dict) and item.get("target") == "preview"
-            ),
-            None,
-        )
-        assert isinstance(preview_item, dict), preview
-        assert preview_item.get("valid") is True, preview_item
-        preview_path = Path(str(preview_item.get("path") or ""))
-        assert preview_path.is_file(), preview_item
-        preview_info = probe_media(preview_path)
-        assert preview_info.has_audio is True, preview_info
-        assert preview_info.width > 0 and preview_info.height > 0
-        source_fps = plan.media.fps_num / plan.media.fps_den
-        tolerance_sec = max(0.25, 2.0 / source_fps)
-        assert abs(preview_info.duration_sec - plan.edited_duration_sec) <= (
-            tolerance_sec
-        )
-        expected_frames = int(preview_item.get("expected_frames") or 0)
-        if expected_frames > 0:
-            assert abs(preview_info.total_frames - expected_frames) <= 2
-        print(f"[real_media] preview_melt={melt_elapsed:.3f}s")
-    else:
-        print("[real_media] melt ausente; render preview opt-in nao executado")
-````
-
-## File: .opencode/commands/testarVFDecup.md
-````markdown
----
-description: Teste completo do vf-cut v6.0.0 (Word-Atomic) na pasta atual
----
-
-# /testarVFDecup — teste completo do vf-cut v6.0.0
-
-Execute um teste ponta a ponta do motor `vf-cut` v6.0.0 usando o MCP
-`vf-cut` registrado nesta pasta. Trabalhe dentro da pasta atual e
-mostre um relatório PASS/FAIL claro ao final.
-
-1. **Mídia de teste**: procure um vídeo/áudio na pasta atual ou em
-   subpastas (`*.mp4`, `*.mkv`, `*.mov`, `*.webm`, `*.wav`, `*.mp3`,
-   `*.m4a`). Se não houver, gere um MP4 sintético curto com FFmpeg
-   (`testsrc2` + `sine`, 4 s) dentro de `.vf_decup_test/` e informe o
-   caminho usado.
-2. **Health**: rode `cut_health(work_dir=".vf_decup_test/work")` e
-   confirme `ok`, `vad_ok`, `aligner.ok`, `aligner.probe.ok`,
-   `aligner.probe.device_used` e `forward_ok`. Se falhar, pare e
-   mostre `error_code` e `fix_hint`.
-3. **Análise**: rode `cut_analyze(video_path=..., work_dir=".vf_decup_test/work",
-   language="pt", glossary=[...], topic="...")`. Se precisar de glossário,
-   rode antes `sample_only=True`, extraia 15–35 termos de `sample_text`
-   e repita com `glossary=[...]`. Confirme `reused_from_shared_cache`,
-   `clip_count`, `speech_clip_count`, `non_speech_clip_count` e
-   `editorial_counts`.
-4. **Transcript**: rode `cut_transcript(work_dir, offset=0, limit=40,
-   overlap=5)` e leia 100% dos blocos até `next_offset == null` e
-   `read_progress.complete == true`. Resuma as flags encontradas.
-5. **Locate phrase**: rode `cut_locate_phrase` com uma palavra/frase do
-   transcript e confirme `count >= 1` (ou reporte ausência sem falhar o
-   teste se a mídia não tiver fala).
-6. **Plano + micro-verify**: rode `cut_plan` com `dry_run=True` e depois
-   `dry_run=False`, `verify_audio=True`, usando `word_gap_ms=35`,
-   `sentence_gap_ms=95`, `min_cut_silence_ms=160`, `edge_guard_ms=15`
-   (ou os parâmetros simples que o usuário pedir) e
-   `auto_apply_safe_actions=True` se houver repetições residuais.
-   Confira `profile_used`, `residual_repetitions`,
-   `destructive_drop_warnings`, `broken_continuity_warnings`,
-   `long_silent_gaps`, `risky_cuts_count`, `verify_passed` e
-   `verify_summary`. Se houver pendências, tente corrigir com
-   `update_mode="merge"`/`trim_clips`/`discard_ranges`; não exporte com
-   `repetition_gate_passed == false` ou `verify_passed != true`.
-7. **Export**: rode `cut_export(work_dir, output_dir=".vf_decup_test/output",
-   targets=["kdenlive"], require_verify=True)`. Confirme `ok`, o
-   `.kdenlive` final, a cópia de estágio e os artefatos em
-   `_dados/state/` e `_relatorios/` (`job_state`, `base_timeline`,
-   `edited_transcript`, `source_transcript`, `audio_envelope`,
-   roteiro editado).
-8. **Cache/status**: rode `cut_reuse_or_status` para a mídia testada e
-   informe `hit`, `cache_dir` e `available_bases`.
-9. **Relatório final**: mostre uma tabela PASS/FAIL por etapa, o
-   `profile_used`, `verify_summary`, avisos, caminhos de saída e o
-   comando para repetir. Não apague `.vf_decup_test/` sem pedido.
-````
-
-## File: src/vf_cut/__init__.py
-````python
-"""vf-cut: standalone AI rough-cut engine."""
+"""vf_decup: standalone AI rough-cut engine."""
 
 __version__ = "6.0.0"
 ````
 
-## File: src/vf_cut/acoustic.py
+## File: src/vf_decup/acoustic.py
 ````python
-"""Vectorized acoustic primitives for vf-cut v6.0."""
+"""Vectorized acoustic primitives for vf_decup v6.0."""
 
 from __future__ import annotations
 
@@ -1442,9 +548,9 @@ def snap_clip_boundaries(
     return new_start, new_end, protected_left, protected_right
 ````
 
-## File: src/vf_cut/aligner.py
+## File: src/vf_decup/aligner.py
 ````python
-"""Global MMS-300M phonetic alignment for vf-cut v6.0."""
+"""Global MMS-300M phonetic alignment for vf_decup v6.0."""
 
 from __future__ import annotations
 
@@ -2486,9 +1592,9 @@ def probe_aligner(
     return result
 ````
 
-## File: src/vf_cut/asr.py
+## File: src/vf_decup/asr.py
 ````python
-"""Batched Whisper transcription with VAD macro-chunks for vf-cut v6.0."""
+"""Batched Whisper transcription with VAD macro-chunks for vf_decup v6.0."""
 
 from __future__ import annotations
 
@@ -4166,9 +3272,9 @@ def extract_post_transcript_glossary_candidates(
 suggest_post_glossary_candidates = extract_post_transcript_glossary_candidates
 ````
 
-## File: src/vf_cut/cli.py
+## File: src/vf_decup/cli.py
 ````python
-"""Thin command-line entrypoint for vf-cut."""
+"""Thin command-line entrypoint for vf_decup."""
 
 from __future__ import annotations
 
@@ -4235,7 +3341,7 @@ def _parse_output_names(values: list[str]) -> dict[str, str]:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vf-cut")
+    parser = argparse.ArgumentParser(prog="vf_decup")
     parser.add_argument("--version", action="version", version=__version__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -4575,7 +3681,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ````
 
-## File: src/vf_cut/graph.py
+## File: src/vf_decup/graph.py
 ````python
 """Word graph construction and deterministic Layer-1 error detection."""
 
@@ -5367,9 +4473,9 @@ def build_word_graph(
     )
 ````
 
-## File: src/vf_cut/mcp_server.py
+## File: src/vf_decup/mcp_server.py
 ````python
-"""FastMCP server exposing the four vf-cut tools."""
+"""FastMCP server exposing the four vf_decup tools."""
 
 from __future__ import annotations
 
@@ -5474,7 +4580,7 @@ DEFAULT_EXPORT_TARGETS: tuple[ExportTarget, ...] = ("kdenlive",)
 
 EXPORT_TARGETS: tuple[ExportTarget, ...] = ("kdenlive", "preview", "final")
 
-mcp = FastMCP("vf-cut", version=__version__)
+mcp = FastMCP("vf_decup", version=__version__)
 _PROGRESS_LOCK = threading.Lock()
 _EXPORT_LOCKS: dict[str, threading.Lock] = {}
 _EXPORT_LOCKS_GUARD = threading.Lock()
@@ -5520,7 +4626,7 @@ def _write_progress(work: Path, stage: str, current: int, total: int) -> None:
             encoding="utf-8",
         )
         os.replace(temporary, work / "progress.json")
-    _safe_stderr(f"[vf-cut] {stage} {current}/{total}")
+    _safe_stderr(f"[vf_decup] {stage} {current}/{total}")
 
 
 ProgressCallback = Callable[[str, int, int], None]
@@ -5559,7 +4665,7 @@ def _report_context_progress(
         future.result(timeout=2.0)
     except Exception as exc:
         _safe_stderr(
-            f"[vf-cut] progress warning: {type(exc).__name__}: {exc}"
+            f"[vf_decup] progress warning: {type(exc).__name__}: {exc}"
         )
 
 
@@ -5624,7 +4730,7 @@ _FIX_HINTS = {
     ),
     "ffmpeg_timeout": (
         "Reduza a duracao/qualidade, feche outros processos ou aumente "
-        "VF_CUT_FFMPEG_TIMEOUT."
+        "VF_DECUP_FFMPEG_TIMEOUT."
     ),
     "render_cancelled": "Outro bloco falhou; corrija o erro e reinicie o export.",
     "media_error": "Leia stderr_tail, corrija o comando/arquivo e repita.",
@@ -8758,7 +7864,7 @@ def _health_impl(
         if work_dir:
             work = Path(work_dir).resolve()
             work.mkdir(parents=True, exist_ok=True)
-            probe_file = work / ".vf_cut_health.tmp"
+            probe_file = work / ".vf_decup_health.tmp"
             probe_file.write_text("ok", encoding="utf-8")
             probe_file.unlink(missing_ok=True)
             result["work_dir"] = str(work)
@@ -8768,7 +7874,7 @@ def _health_impl(
                 shutil.disk_usage(work).free / (1024 * 1024), 1
             )
         else:
-            temp_root = Path(tempfile.mkdtemp(prefix="vf-cut-health-"))
+            temp_root = Path(tempfile.mkdtemp(prefix="vf_decup-health-"))
             result["free_disk_mb"] = round(
                 shutil.disk_usage(temp_root).free / (1024 * 1024), 1
             )
@@ -8791,7 +7897,7 @@ def _health_impl(
             "reason": probe.reason,
         }
         temporary_dir = Path(
-            tempfile.mkdtemp(prefix="vf-cut-health-", dir=temp_root)
+            tempfile.mkdtemp(prefix="vf_decup-health-", dir=temp_root)
         )
         vad_status: dict[str, object] = {"ok": False}
         try:
@@ -9214,7 +8320,7 @@ def cut_health(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="vf-cut-mcp")
+    parser = argparse.ArgumentParser(prog="vf_decup-mcp")
     parser.add_argument(
         "--check",
         action="store_true",
@@ -9232,7 +8338,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ````
 
-## File: src/vf_cut/media.py
+## File: src/vf_decup/media.py
 ````python
 """FFmpeg/ffprobe helpers, RMS analysis and loudness normalization."""
 
@@ -9363,7 +8469,7 @@ _REGISTERED_DLL_DIRS: set[str] = set()
 def _translate_core_error(
     exc: CoreMediaError, *, stage: str = ""
 ) -> MediaError:
-    """Map a ``vf_core`` media error onto the vf-cut public type."""
+    """Map a ``vf_core`` media error onto the vf_decup public type."""
     code = getattr(exc, "code", "media_error")
     if code in {"ffmpeg_failed", "ffmpeg_start_failed"}:
         code = "media_error"
@@ -9449,7 +8555,7 @@ def _run(
 
 
 def _ffmpeg_timeout(duration_sec: float | None) -> int:
-    raw = os.environ.get("VF_CUT_FFMPEG_TIMEOUT", "")
+    raw = os.environ.get("VF_DECUP_FFMPEG_TIMEOUT", "")
     if raw:
         try:
             configured = int(raw)
@@ -9988,7 +9094,7 @@ def probe_gap_visual_motion(
     frames: list[np.ndarray] = []
     try:
         ffmpeg = find_ffmpeg()
-        with tempfile.TemporaryDirectory(prefix="vf-cut-gap-") as temp:
+        with tempfile.TemporaryDirectory(prefix="vf_decup-gap-") as temp:
             for index, fraction in enumerate(
                 np.linspace(0.15, 0.85, sample_count)
             ):
@@ -10544,9 +9650,9 @@ def normalize_loudness_2pass(
     return measured
 ````
 
-## File: src/vf_cut/models.py
+## File: src/vf_decup/models.py
 ````python
-"""Pydantic models and exact rational helpers for vf-cut v6.0.
+"""Pydantic models and exact rational helpers for vf_decup v6.0.
 
 Contract audit (Fase 1, vf-core + sibling MCPs):
 - ``vf_core.contracts.JobState.cut_aligned_words_path`` stores the path to the
@@ -11272,7 +10378,7 @@ class CutPlan(BaseModel):
         if self.version != PLAN_VERSION:
             raise ValueError(
                 f"unsupported cut plan version {self.version!r}; "
-                f"run cut_plan again with vf-cut v{PLAN_VERSION}"
+                f"run cut_plan again with vf_decup v{PLAN_VERSION}"
             )
         if not self.segments:
             if self.total_timeline_samples != 0:
@@ -11336,9 +10442,9 @@ class CutPlan(BaseModel):
         return self
 ````
 
-## File: src/vf_cut/nle.py
+## File: src/vf_decup/nle.py
 ````python
-"""Kdenlive writer for vf-cut plans (the only supported NLE target)."""
+"""Kdenlive writer for vf_decup plans (the only supported NLE target)."""
 
 from __future__ import annotations
 
@@ -11659,7 +10765,398 @@ def validate_nle_file(
     )
 ````
 
-## File: src/vf_cut/planner.py
+## File: src/vf_decup/phonetics.py
+````python
+"""Technical PT-BR/EN/IT phonetic normalization for MMS-300M alignment."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+_PT_DIGITS = (
+    "zero",
+    "um",
+    "dois",
+    "tres",
+    "quatro",
+    "cinco",
+    "seis",
+    "sete",
+    "oito",
+    "nove",
+    "dez",
+    "onze",
+    "doze",
+    "treze",
+    "quatorze",
+    "quinze",
+    "dezesseis",
+    "dezessete",
+    "dezoito",
+    "dezenove",
+)
+_PT_TENS = {
+    2: "vinte",
+    3: "trinta",
+    4: "quarenta",
+    5: "cinquenta",
+    6: "sessenta",
+    7: "setenta",
+    8: "oitenta",
+    9: "noventa",
+}
+_PT_HUNDREDS = {
+    1: "cento",
+    2: "duzentos",
+    3: "trezentos",
+    4: "quatrocentos",
+    5: "quinhentos",
+    6: "seiscentos",
+    7: "setecentos",
+    8: "oitocentos",
+    9: "novecentos",
+}
+
+_EN_DIGITS = (
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+)
+_EN_TENS = {
+    2: "twenty",
+    3: "thirty",
+    4: "forty",
+    5: "fifty",
+    6: "sixty",
+    7: "seventy",
+    8: "eighty",
+    9: "ninety",
+}
+
+_IT_DIGITS = (
+    "zero",
+    "uno",
+    "due",
+    "tre",
+    "quattro",
+    "cinque",
+    "sei",
+    "sette",
+    "otto",
+    "nove",
+    "dieci",
+    "undici",
+    "dodici",
+    "tredici",
+    "quattordici",
+    "quindici",
+    "sedici",
+    "diciassette",
+    "diciotto",
+    "diciannove",
+)
+_IT_TENS = {
+    2: "venti",
+    3: "trenta",
+    4: "quaranta",
+    5: "cinquanta",
+    6: "sessanta",
+    7: "settanta",
+    8: "ottanta",
+    9: "novanta",
+}
+
+_LETTER_NAMES_PT = {
+    "a": "a",
+    "b": "be",
+    "c": "ce",
+    "d": "de",
+    "e": "e",
+    "f": "efe",
+    "g": "ge",
+    "h": "aga",
+    "i": "i",
+    "j": "jota",
+    "k": "ca",
+    "l": "ele",
+    "m": "eme",
+    "n": "ene",
+    "o": "o",
+    "p": "pe",
+    "q": "que",
+    "r": "erre",
+    "s": "esse",
+    "t": "te",
+    "u": "u",
+    "v": "ve",
+    "w": "dabliu",
+    "x": "xis",
+    "y": "ipsilon",
+    "z": "ze",
+}
+_ACRONYMS = {
+    "MCP": "eme ce pe",
+    "API": "a pe i",
+    "LLM": "ele ele eme",
+    "OBS": "o be esse",
+    "SQL": "esse que ele",
+    "CPU": "ce pe u",
+    "GPU": "ge pe u",
+    "CLI": "ce ele i",
+    "SDK": "esse de ca",
+    "FPS": "efe pe esse",
+    "CSV": "ce esse ve",
+    "PDF": "pe de efe",
+    "HTML": "aga te eme ele",
+    "CSS": "ce esse esse",
+    "IA": "i a",
+    "AI": "ei ai",
+    "URL": "u erre ele",
+    "VRAM": "ve ram",
+    "JSON": "djeison",
+    "CUDA": "cuda",
+    "NLE": "ene ele e",
+    "XML": "xis eme ele",
+    "MP4": "eme pe quatro",
+    "WAV": "dabliu a ve",
+}
+
+_MONEY_BRL_RE = re.compile(r"R\$\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_MONEY_EUR_RE = re.compile(r"€\s*(\d+(?:\.\d+)?)")
+_MONEY_USD_RE = re.compile(r"\$\s*(\d+(?:\.\d+)?)")
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_VERSION_RE = re.compile(r"\b[vV](\d+(?:\.\d+)+)\b")
+_DECIMAL_RE = re.compile(r"(?<![\w.])(\d+\.\d+)(?![\w.])")
+_ACRONYM_RE = re.compile(r"\b[A-Z]{2,}[0-9]*\b")
+_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ]+(?:'[A-Za-zÀ-ÿ]+)*|[0-9]+")
+
+
+def _below_1000_pt(value: int) -> str:
+    if value < 20:
+        return _PT_DIGITS[value]
+    if value < 100:
+        ten, unit = divmod(value, 10)
+        if unit == 0:
+            return _PT_TENS[ten]
+        return f"{_PT_TENS[ten]} e {_PT_DIGITS[unit]}"
+    hundred, remainder = divmod(value, 100)
+    if hundred == 1:
+        if remainder == 0:
+            return "cem"
+        return f"cento e {_below_1000_pt(remainder)}"
+    prefix = _PT_HUNDREDS[hundred]
+    if remainder == 0:
+        return prefix
+    return f"{prefix} e {_below_1000_pt(remainder)}"
+
+
+def _number_pt(value: int) -> str:
+    if value < 1000:
+        return _below_1000_pt(value)
+    thousands, remainder = divmod(value, 1000)
+    prefix = "mil" if thousands == 1 else f"{_below_1000_pt(thousands)} mil"
+    if remainder == 0:
+        return prefix
+    separator = " e " if remainder < 100 or remainder % 100 == 0 else " "
+    return f"{prefix}{separator}{_below_1000_pt(remainder)}"
+
+
+def _below_1000_en(value: int) -> str:
+    if value < 20:
+        return _EN_DIGITS[value]
+    if value < 100:
+        ten, unit = divmod(value, 10)
+        if unit == 0:
+            return _EN_TENS[ten]
+        return f"{_EN_TENS[ten]} {_EN_DIGITS[unit]}"
+    hundred, remainder = divmod(value, 100)
+    prefix = f"{_EN_DIGITS[hundred]} hundred"
+    if remainder == 0:
+        return prefix
+    return f"{prefix} {_below_1000_en(remainder)}"
+
+
+def _number_en(value: int) -> str:
+    if value < 1000:
+        return _below_1000_en(value)
+    thousands, remainder = divmod(value, 1000)
+    prefix = (
+        "one thousand"
+        if thousands == 1
+        else f"{_below_1000_en(thousands)} thousand"
+    )
+    if remainder == 0:
+        return prefix
+    return f"{prefix} {_below_1000_en(remainder)}"
+
+
+def _below_1000_it(value: int) -> str:
+    if value < 20:
+        return _IT_DIGITS[value]
+    if value < 100:
+        ten, unit = divmod(value, 10)
+        prefix = _IT_TENS[ten]
+        if unit == 0:
+            return prefix
+        if unit in (1, 8):
+            prefix = prefix[:-1]
+        return prefix + _IT_DIGITS[unit]
+    hundred, remainder = divmod(value, 100)
+    prefix = "cento" if hundred == 1 else _IT_DIGITS[hundred] + "cento"
+    if remainder == 0:
+        return prefix
+    return prefix + _below_1000_it(remainder)
+
+
+def _number_it(value: int) -> str:
+    if value < 1000:
+        return _below_1000_it(value)
+    thousands, remainder = divmod(value, 1000)
+    prefix = "mille" if thousands == 1 else f"{_below_1000_it(thousands)}mila"
+    if remainder == 0:
+        return prefix
+    return prefix + _below_1000_it(remainder)
+
+
+def _language_code(language: str) -> str:
+    code = (language or "pt").strip().lower()[:2]
+    return code if code in {"pt", "en", "it"} else "pt"
+
+
+def _number_words(value: int, language: str) -> str:
+    code = _language_code(language)
+    if code == "en":
+        return _number_en(value)
+    if code == "it":
+        return _number_it(value)
+    return _number_pt(value)
+
+
+def _single_digit_word(digit: str, language: str) -> str:
+    return _number_words(int(digit), language)
+
+
+def _integer_words(raw: str, language: str) -> str:
+    code = _language_code(language)
+    digits = raw.strip() or "0"
+    if len(digits) > 4 or int(digits) > 9999:
+        return " ".join(_single_digit_word(character, code) for character in digits)
+    return _number_words(int(digits), code)
+
+
+def _decimal_words(raw: str, language: str) -> str:
+    code = _language_code(language)
+    whole, fraction = raw.split(".", 1)
+    whole_words = _integer_words(whole, code)
+    fraction_words = " ".join(
+        _single_digit_word(character, code) for character in fraction
+    )
+    separator = {"pt": "ponto", "en": "point", "it": "punto"}[code]
+    return f"{whole_words} {separator} {fraction_words}"
+
+
+def _number_phrase(raw: str, language: str) -> str:
+    if "." in raw:
+        return _decimal_words(raw, language)
+    return _integer_words(raw, language)
+
+
+def _replace_currency(text: str, language: str) -> str:
+    replacements = (
+        (_MONEY_BRL_RE, "reais"),
+        (_MONEY_EUR_RE, "euros"),
+        (_MONEY_USD_RE, "dolares"),
+    )
+    for pattern, label in replacements:
+        def replace(match: re.Match[str], suffix: str = label) -> str:
+            return f"{_number_phrase(match.group(1), language)} {suffix}"
+
+        text = pattern.sub(replace, text)
+    return text
+
+
+def _replace_acronyms(text: str) -> str:
+    def expand(match: re.Match[str]) -> str:
+        token = match.group(0)
+        mapped = _ACRONYMS.get(token)
+        if mapped is not None:
+            return mapped
+        parts: list[str] = []
+        for character in token:
+            if character.isdigit():
+                parts.append(_single_digit_word(character, "pt"))
+            else:
+                parts.append(
+                    _LETTER_NAMES_PT.get(character.lower(), character.lower())
+                )
+        return " ".join(parts)
+
+    return _ACRONYM_RE.sub(expand, text)
+
+
+def normalize_word_for_mms(text: str, language: str = "pt") -> str:
+    """Normalize technical text into MMS_FA's lowercase ASCII phonetic words.
+
+    Expands numbers (0..9999), decimals, versions, percentages, currencies and
+    technical acronyms, folds diacritics and keeps only ``[a-z']`` words
+    separated by single spaces. Pure punctuation returns an empty string.
+    """
+    code = _language_code(language)
+    raw = str(text or "").replace("’", "'").replace("‘", "'")
+    if not raw.strip():
+        return ""
+
+    raw = _replace_currency(raw, code)
+    raw = _PERCENT_RE.sub(
+        lambda match: f"{_number_phrase(match.group(1), code)} por cento",
+        raw,
+    )
+    raw = _VERSION_RE.sub(
+        lambda match: f"ve {_decimal_words(match.group(1), code)}",
+        raw,
+    )
+    raw = _DECIMAL_RE.sub(
+        lambda match: _decimal_words(match.group(1), code),
+        raw,
+    )
+    raw = _replace_acronyms(raw)
+
+    words: list[str] = []
+    for token in _TOKEN_RE.findall(raw):
+        if token.isdigit():
+            words.append(_integer_words(token, code))
+            continue
+        folded = unicodedata.normalize("NFKD", token.casefold())
+        cleaned = "".join(
+            character
+            for character in folded
+            if not unicodedata.combining(character)
+        )
+        cleaned = re.sub(r"[^a-z']+", "", cleaned)
+        if cleaned:
+            words.append(cleaned)
+    return " ".join(" ".join(words).split())
+````
+
+## File: src/vf_decup/planner.py
 ````python
 """Word-Atomic v6.0 cut planner with spacing engine and editorial gates."""
 
@@ -13829,7 +13326,7 @@ def build_cut_plan(
     return plan
 ````
 
-## File: src/vf_cut/reports.py
+## File: src/vf_decup/reports.py
 ````python
 """Reports and vf_core bridge artifacts for Word-Atomic cut plans."""
 
@@ -13980,7 +13477,7 @@ def build_edited_transcript(
             last_sentence_end = sentence_end
 
     transcript = EditedTranscript(
-        origin="vf_cut",
+        origin="vf_decup",
         language=language,
         source_video=str(Path(plan.source_path).resolve()),
         edited_video=edited_video,
@@ -14047,7 +13544,7 @@ def build_source_transcript(
             )
         )
     return EditedTranscript(
-        origin="vf_cut",
+        origin="vf_decup",
         language=language,
         source_video=str(Path(plan.source_path).resolve()),
         fps_num=plan.media.fps_num,
@@ -14470,9 +13967,9 @@ def write_plan_reports(
     write_json_atomic(work_path / "edited_transcript.json", transcript)
 ````
 
-## File: src/vf_cut/setup_local.py
+## File: src/vf_decup/setup_local.py
 ````python
-"""Register vf-cut in a local OpenCode workspace, never in the global config.
+"""Register vf_decup in a local OpenCode workspace, never in the global config.
 
 The ``align`` extra installs ``torch``, ``torchaudio`` (MMS-300M) and
 ``transformers``; ``_mcp_command`` launches the server with that extra.
@@ -14498,12 +13995,12 @@ from .mcp_server import run_self_check
 ALIGN_EXTRA = "align"
 
 _TESTAR_VFDECUP_DESCRIPTION = (
-    "Teste completo do vf-cut v6.0.0 (Word-Atomic) na pasta atual"
+    "Teste completo do vf_decup v6.0.0 (Word-Atomic) na pasta atual"
 )
-_TESTAR_VFDECUP_BODY = """# /testarVFDecup — teste completo do vf-cut v6.0.0
+_TESTAR_VFDECUP_BODY = """# /testarVFDecup — teste completo do vf_decup v6.0.0
 
-Execute um teste ponta a ponta do motor `vf-cut` v6.0.0 usando o MCP
-`vf-cut` registrado nesta pasta. Trabalhe dentro da pasta atual e
+Execute um teste ponta a ponta do motor `vf_decup` v6.0.0 usando o MCP
+`vf_decup` registrado nesta pasta. Trabalhe dentro da pasta atual e
 mostre um relatório PASS/FAIL claro ao final.
 
 1. **Mídia de teste**: procure um vídeo/áudio na pasta atual ou em
@@ -14557,7 +14054,7 @@ class SetupError(RuntimeError):
 
 
 def _project_root() -> Path | None:
-    """Return the source checkout root when vf-cut runs from a project."""
+    """Return the source checkout root when vf_decup runs from a project."""
     for parent in Path(__file__).resolve().parents:
         pyproject = parent / "pyproject.toml"
         if not pyproject.is_file():
@@ -14566,7 +14063,7 @@ def _project_root() -> Path | None:
             text = pyproject.read_text(encoding="utf-8")
         except OSError:
             continue
-        if re.search(r'^name\s*=\s*"vf-cut"', text, re.MULTILINE):
+        if re.search(r'^name\s*=\s*"vf_decup"', text, re.MULTILINE):
             return parent
     return None
 
@@ -14665,12 +14162,12 @@ def _mcp_command() -> list[str]:
             ALIGN_EXTRA,
             "--project",
             str(project_root),
-            "vf-cut-mcp",
+            "vf_decup-mcp",
         ]
     return [
         str(Path(sys.executable).resolve()),
         "-m",
-        "vf_cut.mcp_server",
+        "vf_decup.mcp_server",
     ]
 
 
@@ -14681,7 +14178,7 @@ def _guide_source() -> Path:
     packaged_guide = Path(__file__).resolve().parent / "AGENTS.md"
     if packaged_guide.is_file():
         return packaged_guide
-    raise SetupError("AGENTS.md not found; reinstall vf-cut with its package data")
+    raise SetupError("AGENTS.md not found; reinstall vf_decup with its package data")
 
 
 def _install_testar_command(target: Path) -> list[Path]:
@@ -14708,12 +14205,12 @@ def run(
     create: bool = False,
     self_check: bool = True,
 ) -> dict[str, Any]:
-    """Register the vf-cut MCP server in ``target_dir/opencode.json``.
+    """Register the vf_decup MCP server in ``target_dir/opencode.json``.
 
     Delegates the shared registration mechanics to
     ``vf_core.setup_local.register_mcp_package`` (global-config
     refusal, backup, BOM preservation, guide handling), keeping
-    the vf-cut public contract (``vf_cut_guide`` key, command and
+    the vf_decup public contract (``vf_decup_guide`` key, command and
     self-check) intact.
     """
     target = Path(target_dir).expanduser().resolve()
@@ -14729,13 +14226,13 @@ def run(
             target_dir,
             create=create,
             self_check=self_check,
-            server_name="vf-cut",
+            server_name="vf_decup",
             version=__version__,
             global_config_dirs_fn=default_global_config_dirs,
             mcp_command_fn=_mcp_command,
             guide_source_fn=_guide_source,
             run_self_check_fn=run_self_check,
-            guide_filename="VF_CUT_GUIDE.md",
+            guide_filename="VF_DECUP_GUIDE.md",
             preserve_bom=False,
         )
         command_paths = _install_testar_command(target)
@@ -14746,7 +14243,7 @@ def run(
         raise SetupError(str(exc)) from exc
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="vf-cut-setup-local")
+    parser = argparse.ArgumentParser(prog="vf_decup-setup-local")
     parser.add_argument("target_dir", nargs="?", help="local OpenCode project directory")
     parser.add_argument(
         "--create",
@@ -14771,7 +14268,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             result = verify_align_runtime()
         except SetupError as exc:
-            print(f"vf-cut setup failed: {exc}", file=sys.stderr)
+            print(f"vf_decup setup failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
@@ -14785,7 +14282,7 @@ def main(argv: list[str] | None = None) -> int:
             self_check=not args.no_self_check,
         )
     except Exception as exc:
-        print(f"vf-cut setup failed: {exc}", file=sys.stderr)
+        print(f"vf_decup setup failed: {exc}", file=sys.stderr)
         return 1
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -14798,9 +14295,9 @@ if __name__ == "__main__":
     sys.exit(main())
 ````
 
-## File: src/vf_cut/verify.py
+## File: src/vf_decup/verify.py
 ````python
-"""Read-only acoustic audit and surgical micro-verify for vf-cut v6.0."""
+"""Read-only acoustic audit and surgical micro-verify for vf_decup v6.0."""
 
 from __future__ import annotations
 
@@ -15466,6 +14963,284 @@ def run_read_only_verify(
     return summary
 ````
 
+## File: instalar_vf_decup.bat
+````batch
+@echo off
+setlocal
+chcp 65001 >nul
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+echo vf_decup v6.0.0 - instalador (vf_decup.bat install)
+call "%ROOT%\vf_decup.bat" install %*
+if errorlevel 1 exit /b %errorlevel%
+echo [install] Verificando torchaudio CUDA e torchaudio.pipelines.MMS_FA...
+uv run --project "%ROOT%" --extra align python -m vf_decup.setup_local --check-align
+if errorlevel 1 (
+    echo ERRO: torchaudio CUDA/MMS_FA ausente ou com indice PyTorch divergente. Rode uv sync --project "%ROOT%" --extra align.
+    exit /b 1
+)
+exit /b 0
+````
+
+## File: preparar_pasta_vf_decup.bat
+````batch
+@echo off
+setlocal
+chcp 65001 >nul
+echo vf_decup v6.0.0 - preparar pasta para o MCP (/testarVFDecup)
+call "%~dp0vf_decup.bat" prepare %*
+exit /b %errorlevel%
+````
+
+## File: vf_decup.bat
+````batch
+@echo off
+setlocal enabledelayedexpansion
+chcp 65001 >nul
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+
+set "MODE=%~1"
+if not defined MODE set "MODE=menu"
+if /I "%MODE%"=="install" goto :install
+if /I "%MODE%"=="instalar" goto :install
+if /I "%MODE%"=="prepare" goto :prepare
+if /I "%MODE%"=="preparar" goto :prepare
+if /I "%MODE%"=="test" goto :test
+if /I "%MODE%"=="testar" goto :test
+if /I "%MODE%"=="menu" goto :menu
+
+echo Uso: vf_decup.bat [install ^| prepare ^<pasta^> ^| test ^<pasta^> ^| menu]
+echo.
+echo   install              Instala/atualiza uv, FFmpeg e vf_decup com extra align
+echo   prepare ^<pasta^>      Prepara a pasta de edicao para o MCP e /testarVFDecup
+echo   test ^<pasta^>         Roda o teste local e valida a pasta preparada
+echo   menu                 Abre o menu interativo (padrao)
+exit /b 2
+
+:menu
+echo ==================================================
+echo  vf_decup v6.0.0 - Word-Atomic / MCP / teste completo
+echo ==================================================
+echo  1) Instalar ou atualizar o vf_decup (uv + FFmpeg + align)
+echo  2) Preparar pasta de edicao para o MCP (/testarVFDecup)
+echo  3) Teste completo local (pytest + health + pasta)
+echo  4) Sair
+echo.
+set "OPCAO="
+set /p "OPCAO=Escolha uma opcao [1-4]: "
+if "%OPCAO%"=="1" goto :install
+if "%OPCAO%"=="2" goto :prepare
+if "%OPCAO%"=="3" goto :test
+if "%OPCAO%"=="4" exit /b 0
+echo Opcao invalida.
+goto :menu
+
+:ensure_uv
+where uv >nul 2>nul
+if not errorlevel 1 exit /b 0
+echo [setup] uv nao encontrado. Instalando...
+powershell -NoProfile -ExecutionPolicy ByPass -Command "irm https://astral.sh/uv/install.ps1 | iex"
+if errorlevel 1 (
+    echo ERRO: falha ao instalar o uv.
+    exit /b 1
+)
+set "PATH=!USERPROFILE!\.local\bin;!PATH!"
+where uv >nul 2>nul
+if errorlevel 1 (
+    echo ERRO: uv instalado, mas fora do PATH desta sessao. Feche e abra novamente.
+    exit /b 1
+)
+exit /b 0
+
+:ensure_ffmpeg
+where ffmpeg >nul 2>nul
+if errorlevel 1 goto :install_ffmpeg
+where ffprobe >nul 2>nul
+if not errorlevel 1 exit /b 0
+:install_ffmpeg
+echo [setup] FFmpeg/ffprobe nao encontrados. Tentando instalar com winget...
+where winget >nul 2>nul
+if errorlevel 1 (
+    echo ERRO: winget indisponivel. Instale manualmente: winget install Gyan.FFmpeg
+    exit /b 1
+)
+winget install Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements --silent
+if errorlevel 1 (
+    echo ERRO: winget nao instalou o FFmpeg.
+    exit /b 1
+)
+set "PATH=!LOCALAPPDATA!\Microsoft\WinGet\Links;!PATH!"
+where ffmpeg >nul 2>nul
+if errorlevel 1 (
+    echo ERRO: FFmpeg instalado, mas fora do PATH desta sessao. Feche e abra novamente.
+    exit /b 1
+)
+where ffprobe >nul 2>nul
+if errorlevel 1 (
+    echo ERRO: ffprobe nao encontrado apos instalar o FFmpeg.
+    exit /b 1
+)
+exit /b 0
+
+:do_install
+call :ensure_uv
+if errorlevel 1 exit /b 1
+call :ensure_ffmpeg
+if errorlevel 1 exit /b 1
+echo [install] Sincronizando vf_decup v6.0.0 com extra align (torch + torchaudio/MMS-300M)...
+uv sync --project "%ROOT%" --extra align
+if errorlevel 1 (
+    echo ERRO: uv sync falhou.
+    exit /b 1
+)
+uv run --project "%ROOT%" --extra align vf_decup --version
+if errorlevel 1 (
+    echo ERRO: vf_decup nao respondeu ao --version.
+    exit /b 1
+)
+uv run --project "%ROOT%" --extra align vf_decup-mcp --check >nul
+if errorlevel 1 (
+    echo ERRO: vf_decup-mcp --check falhou.
+    exit /b 1
+)
+exit /b 0
+
+:install
+call :do_install
+if errorlevel 1 goto :fail
+echo.
+echo Instalacao concluida. Para preparar uma pasta de edicao:
+echo   vf_decup.bat prepare "C:\Caminho\Da\Sua\Pasta"
+if /I "%MODE%"=="menu" goto :menu
+pause
+exit /b 0
+
+:prepare
+set "TARGET=%~2"
+if not defined TARGET set /p "TARGET=Digite o caminho completo da pasta de edicao: "
+if not defined TARGET (
+    echo ERRO: caminho da pasta de edicao vazio.
+    goto :fail
+)
+call :do_install
+if errorlevel 1 goto :fail
+echo [prepare] Registrando MCP vf_decup e comando /testarVFDecup em "%TARGET%"...
+uv run --project "%ROOT%" --extra align python -m vf_decup.setup_local "%TARGET%" --create
+if errorlevel 1 (
+    echo ERRO: falha ao preparar a pasta para o MCP.
+    goto :fail
+)
+echo.
+echo Pasta preparada com sucesso!
+echo   Abra o OpenCode dentro de "%TARGET%"
+echo   Digite /testarVFDecup para rodar o teste completo de ponta a ponta
+echo   Config: "%TARGET%\opencode.json"
+echo   Comando: "%TARGET%\.opencode\commands\testarVFDecup.md"
+if /I "%MODE%"=="menu" goto :menu
+pause
+exit /b 0
+
+:test
+set "TARGET=%~2"
+call :do_install
+if errorlevel 1 goto :fail
+echo [test] Rodando suite de testes do vf_decup v6.0.0...
+uv run --project "%ROOT%" pytest -q
+if errorlevel 1 (
+    echo ERRO: a suite de testes falhou.
+    goto :fail
+)
+echo [test] Validando health local (sem probe pesado de modelo)...
+uv run --project "%ROOT%" --extra align vf_decup health --no-probe-aligner
+if errorlevel 1 (
+    echo ERRO: vf_decup health retornou falha.
+    goto :fail
+)
+if defined TARGET (
+    if not exist "%TARGET%\opencode.json" (
+        echo ERRO: "%TARGET%\opencode.json" nao encontrado. Rode prepare antes.
+        goto :fail
+    )
+    if not exist "%TARGET%\.opencode\commands\testarVFDecup.md" (
+        echo ERRO: comando /testarVFDecup ausente na pasta preparada.
+        goto :fail
+    )
+    echo [test] Pasta preparada validada. Abra o OpenCode nela e digite /testarVFDecup
+)
+echo.
+echo Teste local concluido com PASS.
+if /I "%MODE%"=="menu" goto :menu
+pause
+exit /b 0
+
+:fail
+echo.
+echo Falha detectada. Leia as mensagens acima e tente novamente.
+if /I "%MODE%"=="menu" goto :menu
+pause
+exit /b 1
+````
+
+## File: .opencode/commands/testarVFDecup.md
+````markdown
+---
+description: Teste completo do vf_decup v6.0.0 (Word-Atomic) na pasta atual
+---
+
+# /testarVFDecup — teste completo do vf_decup v6.0.0
+
+Execute um teste ponta a ponta do motor `vf_decup` v6.0.0 usando o MCP
+`vf_decup` registrado nesta pasta. Trabalhe dentro da pasta atual e
+mostre um relatório PASS/FAIL claro ao final.
+
+1. **Mídia de teste**: procure um vídeo/áudio na pasta atual ou em
+   subpastas (`*.mp4`, `*.mkv`, `*.mov`, `*.webm`, `*.wav`, `*.mp3`,
+   `*.m4a`). Se não houver, gere um MP4 sintético curto com FFmpeg
+   (`testsrc2` + `sine`, 4 s) dentro de `.vf_decup_test/` e informe o
+   caminho usado.
+2. **Health**: rode `cut_health(work_dir=".vf_decup_test/work")` e
+   confirme `ok`, `vad_ok`, `aligner.ok`, `aligner.probe.ok`,
+   `aligner.probe.device_used` e `forward_ok`. Se falhar, pare e
+   mostre `error_code` e `fix_hint`.
+3. **Análise**: rode `cut_analyze(video_path=..., work_dir=".vf_decup_test/work",
+   language="pt", glossary=[...], topic="...")`. Se precisar de glossário,
+   rode antes `sample_only=True`, extraia 15–35 termos de `sample_text`
+   e repita com `glossary=[...]`. Confirme `reused_from_shared_cache`,
+   `clip_count`, `speech_clip_count`, `non_speech_clip_count` e
+   `editorial_counts`.
+4. **Transcript**: rode `cut_transcript(work_dir, offset=0, limit=40,
+   overlap=5)` e leia 100% dos blocos até `next_offset == null` e
+   `read_progress.complete == true`. Resuma as flags encontradas.
+5. **Locate phrase**: rode `cut_locate_phrase` com uma palavra/frase do
+   transcript e confirme `count >= 1` (ou reporte ausência sem falhar o
+   teste se a mídia não tiver fala).
+6. **Plano + micro-verify**: rode `cut_plan` com `dry_run=True` e depois
+   `dry_run=False`, `verify_audio=True`, usando `word_gap_ms=35`,
+   `sentence_gap_ms=95`, `min_cut_silence_ms=160`, `edge_guard_ms=15`
+   (ou os parâmetros simples que o usuário pedir) e
+   `auto_apply_safe_actions=True` se houver repetições residuais.
+   Confira `profile_used`, `residual_repetitions`,
+   `destructive_drop_warnings`, `broken_continuity_warnings`,
+   `long_silent_gaps`, `risky_cuts_count`, `verify_passed` e
+   `verify_summary`. Se houver pendências, tente corrigir com
+   `update_mode="merge"`/`trim_clips`/`discard_ranges`; não exporte com
+   `repetition_gate_passed == false` ou `verify_passed != true`.
+7. **Export**: rode `cut_export(work_dir, output_dir=".vf_decup_test/output",
+   targets=["kdenlive"], require_verify=True)`. Confirme `ok`, o
+   `.kdenlive` final, a cópia de estágio e os artefatos em
+   `_dados/state/` e `_relatorios/` (`job_state`, `base_timeline`,
+   `edited_transcript`, `source_transcript`, `audio_envelope`,
+   roteiro editado).
+8. **Cache/status**: rode `cut_reuse_or_status` para a mídia testada e
+   informe `hit`, `cache_dir` e `available_bases`.
+9. **Relatório final**: mostre uma tabela PASS/FAIL por etapa, o
+   `profile_used`, `verify_summary`, avisos, caminhos de saída e o
+   comando para repetir. Não apague `.vf_decup_test/` sem pedido.
+````
+
 ## File: tests/conftest.py
 ````python
 from __future__ import annotations
@@ -15478,7 +15253,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from vf_cut import models
+from vf_decup import models
 
 
 @pytest.fixture
@@ -15520,7 +15295,7 @@ def make_wav_16k(tmp_path: Path) -> Callable[..., Path]:
 def synthetic_media(tmp_path: Path) -> models.MediaInfo:
     """Build a deterministic synthetic MediaInfo backed by a dummy file."""
     source = tmp_path / "synthetic_source.mp4"
-    source.write_bytes(b"vf-cut synthetic media fixture")
+    source.write_bytes(b"vf_decup synthetic media fixture")
     return models.MediaInfo(
         path=str(source),
         duration_sec=300 * 1001 / 30000,
@@ -15560,6 +15335,452 @@ def make_word_graph() -> Callable[..., models.WordGraph]:
     return _make
 ````
 
+## File: tests/test_real_media_golden.py
+````python
+"""Opt-in golden smoke against real speech media and real ASR/MMS models."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import wave
+from pathlib import Path
+from typing import Any
+
+import pytest
+from vf_core.contracts import (
+    AudioEnvelope,
+    EditedTranscript,
+    JobState,
+)
+from vf_core.envelope import BaseTimeline
+from vf_core.kdenlive import validate_kdenlive_file
+from vf_core.melt import find_melt
+
+from vf_decup import mcp_server, models
+from vf_decup.media import probe_media
+
+VRAM_LIMIT_BYTES = int(10.5 * 1024**3)
+_MEDIA_SUFFIXES = {
+    ".mp4",
+    ".mkv",
+    ".mov",
+    ".webm",
+    ".m4v",
+    ".wav",
+    ".mp3",
+    ".m4a",
+}
+_SYNTHETIC_PAUSES_SEC = (0.8, 1.5)
+
+
+def _invoke(tool: Any, **kwargs: Any) -> dict[str, Any]:
+    fn = getattr(tool, "fn", tool)
+    result = fn(**kwargs)
+    if inspect.isawaitable(result):
+        result = asyncio.run(result)
+    assert isinstance(result, dict)
+    return result
+
+
+def _find_teste_rapido_media() -> Path | None:
+    candidates: list[Path] = []
+    repo_root = Path(__file__).resolve().parents[1]
+    for base in (Path.cwd() / "TesteRapido", repo_root / "TesteRapido"):
+        if not base.is_dir():
+            continue
+        candidates.extend(
+            sorted(
+                path
+                for path in base.rglob("*")
+                if path.is_file() and path.suffix.casefold() in _MEDIA_SUFFIXES
+            )
+        )
+        if candidates:
+            return candidates[0].resolve()
+    return None
+
+
+def _ffmpeg_has_flite() -> bool:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return False
+    try:
+        completed = subprocess.run(
+            [ffmpeg, "-hide_banner", "-filters"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return re.search(r"(?m)^\s*[A-Z.]+\s+flite\s+", completed.stdout) is not None
+
+
+def _run_ffmpeg(args: list[str]) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.fail(
+            "FFmpeg nao encontrado para gerar a midia golden sintetica. "
+            "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4> ou instale o FFmpeg."
+        )
+    try:
+        subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        pytest.fail(
+            "Falha ao gerar a midia golden sintetica via FFmpeg/flite: "
+            f"{exc.stderr.strip() or exc}. "
+            "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4> para usar uma midia real."
+        )
+
+
+def _write_silence_wav(path: Path, seconds: float, *, rate: int = 48000) -> None:
+    frames = int(round(seconds * rate))
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(b"\x00\x00" * frames)
+
+
+def _read_wav_pcm(path: Path) -> tuple[bytes, int]:
+    with wave.open(str(path), "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        frames = handle.readframes(handle.getnframes())
+    if channels != 1 or width != 2 or rate != 48000:
+        pytest.fail(
+            "WAV sintetico do golden precisa ser mono 16-bit 48 kHz "
+            f"(got channels={channels}, width={width}, rate={rate})."
+        )
+    return frames, rate
+
+
+def _generate_synthetic_video(output_path: Path) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None or not _ffmpeg_has_flite():
+        pytest.fail(
+            "FFmpeg sem o filtro flite para gerar fala sintetica e "
+            "VF_DECUP_GOLDEN_VIDEO nao definido. "
+            "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg "
+            "compilado com libflite."
+        )
+    with tempfile.TemporaryDirectory(
+        prefix="vf_decup-golden-",
+        dir=str(output_path.parent),
+    ) as temp_dir:
+        temp = Path(temp_dir)
+        speech_one = temp / "speech1.wav"
+        speech_two = temp / "speech2.wav"
+        _run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "flite=text='Golden media validation begins now.':voice=slt",
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(speech_one),
+            ]
+        )
+        _run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "flite=text='Second phrase confirms alignment end.':voice=slt",
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(speech_two),
+            ]
+        )
+        silence_short = temp / "silence_short.wav"
+        silence_long = temp / "silence_long.wav"
+        _write_silence_wav(silence_short, _SYNTHETIC_PAUSES_SEC[0])
+        _write_silence_wav(silence_long, _SYNTHETIC_PAUSES_SEC[1])
+        one, rate = _read_wav_pcm(speech_one)
+        two, _rate_two = _read_wav_pcm(speech_two)
+        short, _short_rate = _read_wav_pcm(silence_short)
+        long, _long_rate = _read_wav_pcm(silence_long)
+        combined = temp / "combined.wav"
+        with wave.open(str(combined), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(rate)
+            handle.writeframes(one + short + two + long)
+        duration_sec = (len(one) + len(short) + len(two) + len(long)) / (
+            2 * rate
+        )
+        _run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=black:s=320x180:r=30:d={duration_sec:.3f}",
+                "-i",
+                str(combined),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-shortest",
+                str(output_path),
+            ]
+        )
+    if not output_path.is_file() or output_path.stat().st_size <= 0:
+        pytest.fail(
+            "Midia golden sintetica nao foi gerada. "
+            "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>."
+        )
+    return output_path.resolve()
+
+
+def _resolve_golden_media(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> tuple[Path, str]:
+    env_value = os.environ.get("VF_DECUP_GOLDEN_VIDEO", "").strip()
+    markexpr = str(getattr(request.config.option, "markexpr", "") or "")
+    normalized = markexpr.replace(" ", "")
+    explicitly_selected = (
+        "real_media" in normalized and "notreal_media" not in normalized
+    )
+    if env_value:
+        candidate = Path(env_value).expanduser()
+        if not candidate.is_file():
+            message = (
+                f"VF_DECUP_GOLDEN_VIDEO aponta para arquivo inexistente: "
+                f"{candidate}. Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>."
+            )
+            if explicitly_selected:
+                pytest.fail(message)
+            pytest.skip(message)
+        return candidate.resolve(), "env"
+
+    if not explicitly_selected:
+        pytest.skip(
+            "Golden real_media e opt-in: rode `uv run pytest -m real_media -s` "
+            "ou defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>."
+        )
+
+    if _ffmpeg_has_flite():
+        return (
+            _generate_synthetic_video(tmp_path / "golden_synthetic.mp4"),
+            "flite",
+        )
+    sample = _find_teste_rapido_media()
+    if sample is not None:
+        return sample, "TesteRapido"
+    pytest.fail(
+        "FFmpeg sem filtro flite e nenhuma amostra em TesteRapido/. "
+        "Defina VF_DECUP_GOLDEN_VIDEO=<caminho.mp4> ou use um FFmpeg com "
+        "libflite para gerar a fala sintetica do golden smoke."
+    )
+
+
+def _validate_state_artifacts(state_dir: Path) -> int:
+    assert state_dir.is_dir(), f"_dados/state ausente: {state_dir}"
+    validators: dict[str, Any] = {
+        "_job_state.json": JobState,
+        "_base_timeline.json": BaseTimeline,
+        "_edited_transcript.json": EditedTranscript,
+        "_source_transcript.json": EditedTranscript,
+        "_audio_envelope.json": AudioEnvelope,
+    }
+    validated = 0
+    for suffix, model_type in validators.items():
+        matches = sorted(state_dir.glob(f"*{suffix}"))
+        assert len(matches) == 1, (
+            f"artefato vf_core esperado {suffix} em {state_dir}: {matches}"
+        )
+        model_type.model_validate_json(
+            matches[0].read_text(encoding="utf-8-sig")
+        )
+        validated += 1
+    return validated
+
+
+@pytest.mark.real_media
+def test_real_media_golden_smoke(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> None:
+    media_path, source_kind = _resolve_golden_media(tmp_path, request)
+    work = tmp_path / "golden_work"
+    output = tmp_path / "golden_output"
+    print(
+        f"\n[real_media] fonte={source_kind} midia={media_path}"
+    )
+
+    health_started = time.perf_counter()
+    health = _invoke(mcp_server.cut_health, work_dir=str(work))
+    health_elapsed = time.perf_counter() - health_started
+    assert health.get("ok") is True, health
+    assert health.get("vad_ok") is True, health
+    aligner_info = health.get("aligner")
+    assert isinstance(aligner_info, dict), health
+    assert aligner_info.get("forward_ok") is True, aligner_info
+    print(f"[real_media] health={health_elapsed:.3f}s")
+
+    try:
+        import torch
+    except ImportError:
+        torch = None
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+    language = os.environ.get("VF_DECUP_GOLDEN_LANGUAGE") or (
+        "en" if source_kind == "flite" else "pt"
+    )
+    model_size = os.environ.get("VF_DECUP_GOLDEN_MODEL") or "large-v3"
+    analyze_started = time.perf_counter()
+    analyzed = _invoke(
+        mcp_server.cut_analyze,
+        video_path=str(media_path),
+        work_dir=str(work),
+        language=language,
+        model_size=model_size,
+    )
+    analyze_elapsed = time.perf_counter() - analyze_started
+    assert analyzed.get("ok") is True, analyzed
+    device_used = str(analyzed.get("device_used") or "").strip()
+    assert device_used, analyzed
+    peak_vram_gib: float | None = None
+    if torch is not None and torch.cuda.is_available():
+        peak_bytes = int(torch.cuda.max_memory_allocated())
+        peak_vram_gib = peak_bytes / (1024**3)
+        assert peak_bytes < VRAM_LIMIT_BYTES, (
+            f"Pico de VRAM {peak_vram_gib:.2f} GiB >= limite 10.5 GiB"
+        )
+    print(
+        f"[real_media] analyze={analyze_elapsed:.3f}s device={device_used} "
+        f"peak_vram={peak_vram_gib if peak_vram_gib is not None else 'n/a'}"
+    )
+
+    compact = _invoke(
+        mcp_server.cut_transcript,
+        work_dir=str(work),
+        compact=True,
+    )
+    assert compact.get("ok") is True, compact
+    assert compact.get("read_progress", {}).get("complete") is True, compact
+    assert compact.get("clips"), compact
+
+    plan_started = time.perf_counter()
+    planned = _invoke(
+        mcp_server.cut_plan,
+        work_dir=str(work),
+        word_gap_ms=40,
+        sentence_gap_ms=110,
+        min_cut_silence_ms=180,
+        verify_audio=True,
+    )
+    plan_elapsed = time.perf_counter() - plan_started
+    assert planned.get("ok") is True, planned
+    assert planned.get("verify_passed") is True, planned
+    verify_summary = planned.get("verify_summary")
+    assert isinstance(verify_summary, dict), planned
+    dead_count = int(verify_summary.get("dead_silences_count", -1))
+    assert dead_count == 0, verify_summary
+    plan = models.CutPlan.model_validate_json(
+        (work / "cut_plan.json").read_text(encoding="utf-8-sig")
+    )
+    print(
+        f"[real_media] plan={plan_elapsed:.3f}s "
+        f"edited={plan.edited_duration_sec:.3f}s "
+        f"segments={len(plan.segments)} dead_silences={dead_count}"
+    )
+
+    export_started = time.perf_counter()
+    exported = _invoke(
+        mcp_server.cut_export,
+        work_dir=str(work),
+        output_dir=str(output),
+        targets=["kdenlive"],
+    )
+    export_elapsed = time.perf_counter() - export_started
+    assert exported.get("ok") is True, exported
+    kdenlive_path = Path(str(exported.get("kdenlive_final_path") or ""))
+    assert kdenlive_path.is_file(), exported
+    kdenlive_report = validate_kdenlive_file(kdenlive_path)
+    assert int(kdenlive_report.get("video_clips", 0)) >= 1
+    state_dir = output / "_dados" / "state"
+    validated_artifacts = _validate_state_artifacts(state_dir)
+    assert validated_artifacts == 5
+    print(
+        f"[real_media] export={export_elapsed:.3f}s "
+        f"kdenlive={kdenlive_path.name} vf_core_artifacts={validated_artifacts}"
+    )
+
+    if find_melt() is not None:
+        melt_started = time.perf_counter()
+        preview = _invoke(
+            mcp_server.cut_export,
+            work_dir=str(work),
+            output_dir=str(output),
+            targets=["preview"],
+        )
+        melt_elapsed = time.perf_counter() - melt_started
+        assert preview.get("ok") is True, preview
+        preview_item = next(
+            (
+                item
+                for item in preview.get("outputs", [])
+                if isinstance(item, dict) and item.get("target") == "preview"
+            ),
+            None,
+        )
+        assert isinstance(preview_item, dict), preview
+        assert preview_item.get("valid") is True, preview_item
+        preview_path = Path(str(preview_item.get("path") or ""))
+        assert preview_path.is_file(), preview_item
+        preview_info = probe_media(preview_path)
+        assert preview_info.has_audio is True, preview_info
+        assert preview_info.width > 0 and preview_info.height > 0
+        source_fps = plan.media.fps_num / plan.media.fps_den
+        tolerance_sec = max(0.25, 2.0 / source_fps)
+        assert abs(preview_info.duration_sec - plan.edited_duration_sec) <= (
+            tolerance_sec
+        )
+        expected_frames = int(preview_item.get("expected_frames") or 0)
+        if expected_frames > 0:
+            assert abs(preview_info.total_frames - expected_frames) <= 2
+        print(f"[real_media] preview_melt={melt_elapsed:.3f}s")
+    else:
+        print("[real_media] melt ausente; render preview opt-in nao executado")
+````
+
 ## File: tests/test_asr_aligner.py
 ````python
 from __future__ import annotations
@@ -15571,7 +15792,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from vf_cut import aligner, asr, models, phonetics
+from vf_decup import aligner, asr, models, phonetics
 
 
 def _raw_word(
@@ -16576,8 +16797,8 @@ from vf_core.contracts import EditedTranscript, JobState
 from vf_core.envelope import BaseTimeline
 from vf_core.kdenlive import validate_kdenlive_file
 
-from vf_cut import asr, cli, mcp_server, models, setup_local, verify
-from vf_cut.aligner import normalize_token_for_mms
+from vf_decup import asr, cli, mcp_server, models, setup_local, verify
+from vf_decup.aligner import normalize_token_for_mms
 
 
 @pytest.fixture(scope="session")
@@ -17121,7 +17342,7 @@ def test_setup_local_installs_mcp_and_testar_vfdecup_command(
     assert summary["ok"] is True
     assert (target / "opencode.json").is_file()
     config = json.loads((target / "opencode.json").read_text(encoding="utf-8"))
-    assert "vf-cut" in config["mcp"]
+    assert "vf_decup" in config["mcp"]
     command = target / ".opencode" / "commands" / "testarVFDecup.md"
     compat_command = target / ".opencode" / "command" / "testarVFDecup.md"
     assert command.is_file()
@@ -17140,10 +17361,10 @@ def test_setup_local_installs_mcp_and_testar_vfdecup_command(
         assert tool_name in body
     assert summary["test_command"] == str(command.resolve())
     repo_root = Path(__file__).resolve().parents[1]
-    unified_bat = (repo_root / "vf-cut.bat").read_text(encoding="utf-8")
+    unified_bat = (repo_root / "vf_decup.bat").read_text(encoding="utf-8")
     for token in (
         "--extra align",
-        "vf_cut.setup_local",
+        "vf_decup.setup_local",
         "/testarVFDecup",
         "pytest -q",
         ":install",
@@ -17151,11 +17372,11 @@ def test_setup_local_installs_mcp_and_testar_vfdecup_command(
         ":test",
     ):
         assert token in unified_bat
-    assert "vf-cut.bat" in (
-        repo_root / "instalar_vf_cut.bat"
+    assert "vf_decup.bat" in (
+        repo_root / "instalar_vf_decup.bat"
     ).read_text(encoding="utf-8")
-    assert "vf-cut.bat" in (
-        repo_root / "preparar_pasta_vf_cut.bat"
+    assert "vf_decup.bat" in (
+        repo_root / "preparar_pasta_vf_decup.bat"
     ).read_text(encoding="utf-8")
 
 
@@ -17524,8 +17745,8 @@ import numpy as np
 import pytest
 from vf_core.contracts import AudioEnvelope, EditedTranscript
 
-from vf_cut import graph as graph_module
-from vf_cut import models, planner, reports
+from vf_decup import graph as graph_module
+from vf_decup import models, planner, reports
 
 
 def _media(
@@ -17536,7 +17757,7 @@ def _media(
     fps_den: int = 1,
 ) -> models.MediaInfo:
     source = tmp_path / "source.mp4"
-    source.write_bytes(b"vf-cut synthetic media")
+    source.write_bytes(b"vf_decup synthetic media")
     duration_sec = total_frames * fps_den / fps_num
     return models.MediaInfo(
         path=str(source),
@@ -18667,7 +18888,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from vf_cut import acoustic, media, models
+from vf_decup import acoustic, media, models
 
 
 def _word(
@@ -19226,7 +19447,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from vf_cut import models
+from vf_decup import models
 
 
 def _media(
@@ -19857,7 +20078,7 @@ import numpy as np
 import pytest
 from vf_core.envelope import BaseTimeline
 
-from vf_cut import models, nle, planner, verify
+from vf_decup import models, nle, planner, verify
 
 
 def _media(
@@ -19869,7 +20090,7 @@ def _media(
 ) -> models.MediaInfo:
     source = tmp_path / "source.mp4"
     source.parent.mkdir(parents=True, exist_ok=True)
-    source.write_bytes(b"vf-cut verify/nle fixture")
+    source.write_bytes(b"vf_decup verify/nle fixture")
     duration_sec = total_frames * fps_den / fps_num
     return models.MediaInfo(
         path=str(source),
@@ -20665,8 +20886,8 @@ def _verify_planner_work(tmp_path: Path) -> tuple[models.MediaInfo, models.WordG
 
 ## File: AGENTS.md
 ````markdown
-# vf-cut v6.0.0 — Word-Atomic, MMS-300M e cache compartilhado
-Você opera o motor `vf-cut` via MCP. Trabalhe dentro da pasta do vídeo.
+# vf_decup v6.0.0 — Word-Atomic, MMS-300M e cache compartilhado
+Você opera o motor `vf_decup` via MCP. Trabalhe dentro da pasta do vídeo.
 ## Pergunta única no início (NUNCA pergunte depois)
 Padrão do usuário: `aggressiveness="tight"`, `cut_mode="hard"`, `targets=["kdenlive"]` (preview/final são opt-in; para tela de código/terminal use `preview_height=720`). Retakes: remover takes repetidos mantendo o último; patrocínio e `[FILLER]` mantidos; silêncios e B-roll mudo cortados.
 1. Confirme em **um único bloco curto** apenas o que faltar: vídeo(s) + tema/glossário e se mantém o padrão acima. Sem glossário, rode `cut_analyze(..., sample_only=True)`, extraia 15–35 termos de `sample_text` e repita com `glossary=[...]`.
@@ -20678,8 +20899,8 @@ para executar o teste completo: seleciona mídia (ou gera MP4 sintético),
 roda `cut_health`, `cut_analyze`, lê 100% do `cut_transcript`,
 `cut_locate_phrase`, `cut_plan` com micro-verify, `cut_export` Kdenlive,
 valida os artefatos e `cut_reuse_or_status`, e devolve um relatório PASS/FAIL.
-No Windows, `vf-cut.bat` (menu) concentra instalação, preparação da pasta e
-teste local; `instalar_vf_cut.bat` e `preparar_pasta_vf_cut.bat` delegam para
+No Windows, `vf_decup.bat` (menu) concentra instalação, preparação da pasta e
+teste local; `instalar_vf_decup.bat` e `preparar_pasta_vf_decup.bat` delegam para
 ele.
 
 ## Fluxo obrigatório (autônomo após o início)
@@ -20703,36 +20924,7 @@ ele.
 - `dry_run=True` não persiste estado; use `update_mode="merge"` com `add_*` para preservar descartes/trims anteriores (`add_discard_word_ids`/`remove_discard_word_ids` para palavras). Renders concorrentes no `cut_export` são isolados por `work_dir`.
 - Se `ok: false`, leia `error_code` e `fix_hint`; não apague arquivos.
 - Ao terminar, mostre `profile_used`, flags, gate, `applied_trims`, `long_silent_gaps`, `verify_summary`, avisos e saídas.
-- Erros de trim retornam `error_code` semântico com `fix_hint` (`trim_bounds_conflict`, `trim_word_mismatch`, `trim_index_out_of_range`, `overlapping_excisions`). O extra `align` precisa de `torch` + `torchaudio` (`MMS_FA`, CUDA `cu128` com fallback CPU) + `transformers`; rode `uv sync --extra align` se `aligner.ok` for falso. Golden smoke real: `uv run pytest -m real_media -s` (opcional `VF_CUT_GOLDEN_VIDEO=<caminho.mp4>`).
-````
-
-## File: instalar_vf_cut.bat
-````batch
-@echo off
-setlocal
-chcp 65001 >nul
-set "ROOT=%~dp0"
-if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
-echo vf-cut v6.0.0 - instalador (vf-cut.bat install)
-call "%ROOT%\vf-cut.bat" install %*
-if errorlevel 1 exit /b %errorlevel%
-echo [install] Verificando torchaudio CUDA e torchaudio.pipelines.MMS_FA...
-uv run --project "%ROOT%" --extra align python -m vf_cut.setup_local --check-align
-if errorlevel 1 (
-    echo ERRO: torchaudio CUDA/MMS_FA ausente ou com indice PyTorch divergente. Rode uv sync --project "%ROOT%" --extra align.
-    exit /b 1
-)
-exit /b 0
-````
-
-## File: preparar_pasta_vf_cut.bat
-````batch
-@echo off
-setlocal
-chcp 65001 >nul
-echo vf-cut v6.0.0 - preparar pasta para o MCP (/testarVFDecup)
-call "%~dp0vf-cut.bat" prepare %*
-exit /b %errorlevel%
+- Erros de trim retornam `error_code` semântico com `fix_hint` (`trim_bounds_conflict`, `trim_word_mismatch`, `trim_index_out_of_range`, `overlapping_excisions`). O extra `align` precisa de `torch` + `torchaudio` (`MMS_FA`, CUDA `cu128` com fallback CPU) + `transformers`; rode `uv sync --extra align` se `aligner.ok` for falso. Golden smoke real: `uv run pytest -m real_media -s` (opcional `VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>`).
 ````
 
 ## File: pyproject.toml
@@ -20742,7 +20934,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "vf-cut"
+name = "vf_decup"
 version = "6.0.0"
 description = "Standalone AI rough-cut engine with MCP tools"
 readme = "README.md"
@@ -20774,8 +20966,8 @@ align = [
 ]
 
 [project.scripts]
-vf-cut = "vf_cut.cli:main"
-vf-cut-mcp = "vf_cut.mcp_server:main"
+vf_decup = "vf_decup.cli:main"
+vf_decup-mcp = "vf_decup.mcp_server:main"
 
 [dependency-groups]
 dev = [
@@ -20794,10 +20986,10 @@ torchaudio = { index = "pytorch-cu128" }
 vf-core = { path = "vendor/vf-core", editable = true }
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/vf_cut"]
+packages = ["src/vf_decup"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"AGENTS.md" = "vf_cut/AGENTS.md"
+"AGENTS.md" = "vf_decup/AGENTS.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -20816,12 +21008,12 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["vf_cut"]
+known-first-party = ["vf_decup"]
 ````
 
 ## File: README.md
 ````markdown
-# vf-cut v6.0.0
+# vf_decup v6.0.0
 
 Motor standalone de decupagem **Word-Atomic** para vídeos falados. O áudio é
 extraído uma única vez em 16 kHz e normalizado em memória por loudness
@@ -20834,24 +21026,24 @@ verificação cirúrgica audita a timeline editada e o exportador gera Kdenlive
 
 ## Instalação em 2 passos (Windows)
 
-Use o `.bat` unificado `vf-cut.bat` (menu interativo) ou os comandos diretos:
+Use o `.bat` unificado `vf_decup.bat` (menu interativo) ou os comandos diretos:
 
 ```bat
-vf-cut.bat install
-vf-cut.bat prepare "C:\Edicao\Meu Video"
-vf-cut.bat test "C:\Edicao\Meu Video"
+vf_decup.bat install
+vf_decup.bat prepare "C:\Edicao\Meu Video"
+vf_decup.bat test "C:\Edicao\Meu Video"
 ```
 
-1. **Instalar o motor (uma única vez):** rode `vf-cut.bat install` (ou dê
-   duplo clique em `instalar_vf_cut.bat`, que delega para ele). O script
+1. **Instalar o motor (uma única vez):** rode `vf_decup.bat install` (ou dê
+   duplo clique em `instalar_vf_decup.bat`, que delega para ele). O script
    instala/valida `uv` e FFmpeg/ffprobe, sincroniza `uv sync --extra align`
    com `torch`, `torchaudio` (MMS-300M) e `transformers`, e confirma
-   `vf-cut --version` + `vf-cut-mcp --check`. Os wrappers antigos de
-   `vf-cut` continuam funcionando.
+   `vf_decup --version` + `vf_decup-mcp --check`. Os wrappers antigos de
+   `vf_decup` continuam funcionando.
 
 2. **Preparar cada pasta de edição:** rode
-   `vf-cut.bat prepare "C:\Edicao\Meu Video"` (ou
-   `preparar_pasta_vf_cut.bat "C:\Edicao\Meu Video"`). Sem argumento, o
+   `vf_decup.bat prepare "C:\Edicao\Meu Video"` (ou
+   `preparar_pasta_vf_decup.bat "C:\Edicao\Meu Video"`). Sem argumento, o
    script pede o caminho. Ele registra o MCP apenas em
    `<pasta>\opencode.json`, copia o `AGENTS.md`, preserva configurações
    existentes e instala o comando OpenCode **`/testarVFDecup`** em
@@ -20859,7 +21051,7 @@ vf-cut.bat test "C:\Edicao\Meu Video"
    `.opencode\command\`). Abra o OpenCode na pasta e digite
    `/testarVFDecup` para rodar o teste completo de ponta a ponta.
 
-O modo `vf-cut.bat` sem argumentos abre o menu com instalar/atualizar,
+O modo `vf_decup.bat` sem argumentos abre o menu com instalar/atualizar,
 preparar pasta para o MCP e teste completo local (`pytest -q` + health +
 validação dos arquivos preparados).
 
@@ -20867,7 +21059,7 @@ Requisitos: Windows 11 x64 ou Linux, Python >= 3.11, `uv`, FFmpeg/ffprobe no
 PATH e internet na primeira execução. O modelo Whisper `large-v3` e o pacote
 MMS-300M são baixados na primeira execução do alinhamento.
 
-No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
+No Windows, o instalador encerra `vf_decup-mcp.exe`, seta `PYTHONUTF8=1` e
 `PYTHONIOENCODING=utf-8` e grava essas variáveis no `opencode.json`; o
 `setup_local.py` preserva outras configurações existentes.
 
@@ -20942,32 +21134,32 @@ O playbook operacional está em `AGENTS.md`.
 ## CLI
 
 ```bash
-vf-cut health
-vf-cut analyze video.mp4 ./work --language pt --model-size large-v3
-vf-cut analyze video.mp4 ./work --sample-only
-vf-cut analyze video.mp4 ./work --glossary "OpenCode" --glossary "FastAPI"
-vf-cut transcript ./work --limit 40 --include-words
-vf-cut transcript ./work --compact
-vf-cut plan ./work --dry-run
-vf-cut plan ./work --word-gap-ms 40 --sentence-gap-ms 110 --min-cut-silence-ms 160
-vf-cut plan ./work --discard-word-id 12
-vf-cut plan ./work --verify-audio
-vf-cut plan ./work --full-verify --verify-audio
-vf-cut plan ./work --update-mode merge --add-discard-clip-id 7
-vf-cut plan ./work --update-mode merge --add-discard-word-id 12
-vf-cut export ./work --output-dir ./exports
+vf_decup health
+vf_decup analyze video.mp4 ./work --language pt --model-size large-v3
+vf_decup analyze video.mp4 ./work --sample-only
+vf_decup analyze video.mp4 ./work --glossary "OpenCode" --glossary "FastAPI"
+vf_decup transcript ./work --limit 40 --include-words
+vf_decup transcript ./work --compact
+vf_decup plan ./work --dry-run
+vf_decup plan ./work --word-gap-ms 40 --sentence-gap-ms 110 --min-cut-silence-ms 160
+vf_decup plan ./work --discard-word-id 12
+vf_decup plan ./work --verify-audio
+vf_decup plan ./work --full-verify --verify-audio
+vf_decup plan ./work --update-mode merge --add-discard-clip-id 7
+vf_decup plan ./work --update-mode merge --add-discard-word-id 12
+vf_decup export ./work --output-dir ./exports
 ```
 
 ## Instalação manual e validação
 
 ```bash
 uv sync --extra align
-uv run vf-cut health
+uv run vf_decup health
 uv run ruff check src tests
 uv run pytest -m "not real_media" -q
 uv run pytest -m real_media -s
-uv run vf-cut --version
-uv run vf-cut-mcp --check
+uv run vf_decup --version
+uv run vf_decup-mcp --check
 ```
 
 O extra `align` usa PyTorch CUDA (`cu128`) + `torchaudio` (`MMS_FA`) e
@@ -20979,201 +21171,9 @@ usa:
 uv sync --extra crisper
 ```
 
-O golden smoke `pytest -m real_media` é opt-in e usa `VF_CUT_GOLDEN_VIDEO` se
+O golden smoke `pytest -m real_media` é opt-in e usa `VF_DECUP_GOLDEN_VIDEO` se
 definido; sem ele, gera um MP4 sintético com fala via filtro FFmpeg `flite`
-(ou uma mídia em `TesteRapido/`). Se não houver `VF_CUT_GOLDEN_VIDEO`,
+(ou uma mídia em `TesteRapido/`). Se não houver `VF_DECUP_GOLDEN_VIDEO`,
 `TesteRapido/` nem `flite`, o teste falha explicitamente instruindo
-`VF_CUT_GOLDEN_VIDEO=<caminho.mp4>`.
-````
-
-## File: vf-cut.bat
-````batch
-@echo off
-setlocal enabledelayedexpansion
-chcp 65001 >nul
-set "ROOT=%~dp0"
-if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
-set "PYTHONUTF8=1"
-set "PYTHONIOENCODING=utf-8"
-
-set "MODE=%~1"
-if not defined MODE set "MODE=menu"
-if /I "%MODE%"=="install" goto :install
-if /I "%MODE%"=="instalar" goto :install
-if /I "%MODE%"=="prepare" goto :prepare
-if /I "%MODE%"=="preparar" goto :prepare
-if /I "%MODE%"=="test" goto :test
-if /I "%MODE%"=="testar" goto :test
-if /I "%MODE%"=="menu" goto :menu
-
-echo Uso: vf-cut.bat [install ^| prepare ^<pasta^> ^| test ^<pasta^> ^| menu]
-echo.
-echo   install              Instala/atualiza uv, FFmpeg e vf-cut com extra align
-echo   prepare ^<pasta^>      Prepara a pasta de edicao para o MCP e /testarVFDecup
-echo   test ^<pasta^>         Roda o teste local e valida a pasta preparada
-echo   menu                 Abre o menu interativo (padrao)
-exit /b 2
-
-:menu
-echo ==================================================
-echo  vf-cut v6.0.0 - Word-Atomic / MCP / teste completo
-echo ==================================================
-echo  1) Instalar ou atualizar o vf-cut (uv + FFmpeg + align)
-echo  2) Preparar pasta de edicao para o MCP (/testarVFDecup)
-echo  3) Teste completo local (pytest + health + pasta)
-echo  4) Sair
-echo.
-set "OPCAO="
-set /p "OPCAO=Escolha uma opcao [1-4]: "
-if "%OPCAO%"=="1" goto :install
-if "%OPCAO%"=="2" goto :prepare
-if "%OPCAO%"=="3" goto :test
-if "%OPCAO%"=="4" exit /b 0
-echo Opcao invalida.
-goto :menu
-
-:ensure_uv
-where uv >nul 2>nul
-if not errorlevel 1 exit /b 0
-echo [setup] uv nao encontrado. Instalando...
-powershell -NoProfile -ExecutionPolicy ByPass -Command "irm https://astral.sh/uv/install.ps1 | iex"
-if errorlevel 1 (
-    echo ERRO: falha ao instalar o uv.
-    exit /b 1
-)
-set "PATH=!USERPROFILE!\.local\bin;!PATH!"
-where uv >nul 2>nul
-if errorlevel 1 (
-    echo ERRO: uv instalado, mas fora do PATH desta sessao. Feche e abra novamente.
-    exit /b 1
-)
-exit /b 0
-
-:ensure_ffmpeg
-where ffmpeg >nul 2>nul
-if errorlevel 1 goto :install_ffmpeg
-where ffprobe >nul 2>nul
-if not errorlevel 1 exit /b 0
-:install_ffmpeg
-echo [setup] FFmpeg/ffprobe nao encontrados. Tentando instalar com winget...
-where winget >nul 2>nul
-if errorlevel 1 (
-    echo ERRO: winget indisponivel. Instale manualmente: winget install Gyan.FFmpeg
-    exit /b 1
-)
-winget install Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements --silent
-if errorlevel 1 (
-    echo ERRO: winget nao instalou o FFmpeg.
-    exit /b 1
-)
-set "PATH=!LOCALAPPDATA!\Microsoft\WinGet\Links;!PATH!"
-where ffmpeg >nul 2>nul
-if errorlevel 1 (
-    echo ERRO: FFmpeg instalado, mas fora do PATH desta sessao. Feche e abra novamente.
-    exit /b 1
-)
-where ffprobe >nul 2>nul
-if errorlevel 1 (
-    echo ERRO: ffprobe nao encontrado apos instalar o FFmpeg.
-    exit /b 1
-)
-exit /b 0
-
-:do_install
-call :ensure_uv
-if errorlevel 1 exit /b 1
-call :ensure_ffmpeg
-if errorlevel 1 exit /b 1
-echo [install] Sincronizando vf-cut v6.0.0 com extra align (torch + torchaudio/MMS-300M)...
-uv sync --project "%ROOT%" --extra align
-if errorlevel 1 (
-    echo ERRO: uv sync falhou.
-    exit /b 1
-)
-uv run --project "%ROOT%" --extra align vf-cut --version
-if errorlevel 1 (
-    echo ERRO: vf-cut nao respondeu ao --version.
-    exit /b 1
-)
-uv run --project "%ROOT%" --extra align vf-cut-mcp --check >nul
-if errorlevel 1 (
-    echo ERRO: vf-cut-mcp --check falhou.
-    exit /b 1
-)
-exit /b 0
-
-:install
-call :do_install
-if errorlevel 1 goto :fail
-echo.
-echo Instalacao concluida. Para preparar uma pasta de edicao:
-echo   vf-cut.bat prepare "C:\Caminho\Da\Sua\Pasta"
-if /I "%MODE%"=="menu" goto :menu
-pause
-exit /b 0
-
-:prepare
-set "TARGET=%~2"
-if not defined TARGET set /p "TARGET=Digite o caminho completo da pasta de edicao: "
-if not defined TARGET (
-    echo ERRO: caminho da pasta de edicao vazio.
-    goto :fail
-)
-call :do_install
-if errorlevel 1 goto :fail
-echo [prepare] Registrando MCP vf-cut e comando /testarVFDecup em "%TARGET%"...
-uv run --project "%ROOT%" --extra align python -m vf_cut.setup_local "%TARGET%" --create
-if errorlevel 1 (
-    echo ERRO: falha ao preparar a pasta para o MCP.
-    goto :fail
-)
-echo.
-echo Pasta preparada com sucesso!
-echo   Abra o OpenCode dentro de "%TARGET%"
-echo   Digite /testarVFDecup para rodar o teste completo de ponta a ponta
-echo   Config: "%TARGET%\opencode.json"
-echo   Comando: "%TARGET%\.opencode\commands\testarVFDecup.md"
-if /I "%MODE%"=="menu" goto :menu
-pause
-exit /b 0
-
-:test
-set "TARGET=%~2"
-call :do_install
-if errorlevel 1 goto :fail
-echo [test] Rodando suite de testes do vf-cut v6.0.0...
-uv run --project "%ROOT%" pytest -q
-if errorlevel 1 (
-    echo ERRO: a suite de testes falhou.
-    goto :fail
-)
-echo [test] Validando health local (sem probe pesado de modelo)...
-uv run --project "%ROOT%" --extra align vf-cut health --no-probe-aligner
-if errorlevel 1 (
-    echo ERRO: vf-cut health retornou falha.
-    goto :fail
-)
-if defined TARGET (
-    if not exist "%TARGET%\opencode.json" (
-        echo ERRO: "%TARGET%\opencode.json" nao encontrado. Rode prepare antes.
-        goto :fail
-    )
-    if not exist "%TARGET%\.opencode\commands\testarVFDecup.md" (
-        echo ERRO: comando /testarVFDecup ausente na pasta preparada.
-        goto :fail
-    )
-    echo [test] Pasta preparada validada. Abra o OpenCode nela e digite /testarVFDecup
-)
-echo.
-echo Teste local concluido com PASS.
-if /I "%MODE%"=="menu" goto :menu
-pause
-exit /b 0
-
-:fail
-echo.
-echo Falha detectada. Leia as mensagens acima e tente novamente.
-if /I "%MODE%"=="menu" goto :menu
-pause
-exit /b 1
+`VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>`.
 ````

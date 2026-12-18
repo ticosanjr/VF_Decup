@@ -1,4 +1,4 @@
-"""Vectorized acoustic primitives for vf-cut v6.0."""
+"""Vectorized acoustic primitives for vf_decup v6.0."""
 
 from __future__ import annotations
 

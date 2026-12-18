@@ -12,8 +12,8 @@ from vf_core.contracts import EditedTranscript, JobState
 from vf_core.envelope import BaseTimeline
 from vf_core.kdenlive import validate_kdenlive_file
 
-from vf_cut import asr, cli, mcp_server, models, setup_local, verify
-from vf_cut.aligner import normalize_token_for_mms
+from vf_decup import asr, cli, mcp_server, models, setup_local, verify
+from vf_decup.aligner import normalize_token_for_mms
 
 
 @pytest.fixture(scope="session")
@@ -557,7 +557,7 @@ def test_setup_local_installs_mcp_and_testar_vfdecup_command(
     assert summary["ok"] is True
     assert (target / "opencode.json").is_file()
     config = json.loads((target / "opencode.json").read_text(encoding="utf-8"))
-    assert "vf-cut" in config["mcp"]
+    assert "vf_decup" in config["mcp"]
     command = target / ".opencode" / "commands" / "testarVFDecup.md"
     compat_command = target / ".opencode" / "command" / "testarVFDecup.md"
     assert command.is_file()
@@ -576,10 +576,10 @@ def test_setup_local_installs_mcp_and_testar_vfdecup_command(
         assert tool_name in body
     assert summary["test_command"] == str(command.resolve())
     repo_root = Path(__file__).resolve().parents[1]
-    unified_bat = (repo_root / "vf-cut.bat").read_text(encoding="utf-8")
+    unified_bat = (repo_root / "vf_decup.bat").read_text(encoding="utf-8")
     for token in (
         "--extra align",
-        "vf_cut.setup_local",
+        "vf_decup.setup_local",
         "/testarVFDecup",
         "pytest -q",
         ":install",
@@ -587,11 +587,11 @@ def test_setup_local_installs_mcp_and_testar_vfdecup_command(
         ":test",
     ):
         assert token in unified_bat
-    assert "vf-cut.bat" in (
-        repo_root / "instalar_vf_cut.bat"
+    assert "vf_decup.bat" in (
+        repo_root / "instalar_vf_decup.bat"
     ).read_text(encoding="utf-8")
-    assert "vf-cut.bat" in (
-        repo_root / "preparar_pasta_vf_cut.bat"
+    assert "vf_decup.bat" in (
+        repo_root / "preparar_pasta_vf_decup.bat"
     ).read_text(encoding="utf-8")
 
 

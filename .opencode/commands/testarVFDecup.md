@@ -1,11 +1,11 @@
 ---
-description: Teste completo do vf-cut v6.0.0 (Word-Atomic) na pasta atual
+description: Teste completo do vf_decup v6.0.0 (Word-Atomic) na pasta atual
 ---
 
-# /testarVFDecup — teste completo do vf-cut v6.0.0
+# /testarVFDecup — teste completo do vf_decup v6.0.0
 
-Execute um teste ponta a ponta do motor `vf-cut` v6.0.0 usando o MCP
-`vf-cut` registrado nesta pasta. Trabalhe dentro da pasta atual e
+Execute um teste ponta a ponta do motor `vf_decup` v6.0.0 usando o MCP
+`vf_decup` registrado nesta pasta. Trabalhe dentro da pasta atual e
 mostre um relatório PASS/FAIL claro ao final.
 
 1. **Mídia de teste**: procure um vídeo/áudio na pasta atual ou em

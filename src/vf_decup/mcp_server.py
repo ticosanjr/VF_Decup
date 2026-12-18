@@ -1,4 +1,4 @@
-"""FastMCP server exposing the four vf-cut tools."""
+"""FastMCP server exposing the four vf_decup tools."""
 
 from __future__ import annotations
 
@@ -103,7 +103,7 @@ DEFAULT_EXPORT_TARGETS: tuple[ExportTarget, ...] = ("kdenlive",)
 
 EXPORT_TARGETS: tuple[ExportTarget, ...] = ("kdenlive", "preview", "final")
 
-mcp = FastMCP("vf-cut", version=__version__)
+mcp = FastMCP("vf_decup", version=__version__)
 _PROGRESS_LOCK = threading.Lock()
 _EXPORT_LOCKS: dict[str, threading.Lock] = {}
 _EXPORT_LOCKS_GUARD = threading.Lock()
@@ -149,7 +149,7 @@ def _write_progress(work: Path, stage: str, current: int, total: int) -> None:
             encoding="utf-8",
         )
         os.replace(temporary, work / "progress.json")
-    _safe_stderr(f"[vf-cut] {stage} {current}/{total}")
+    _safe_stderr(f"[vf_decup] {stage} {current}/{total}")
 
 
 ProgressCallback = Callable[[str, int, int], None]
@@ -188,7 +188,7 @@ def _report_context_progress(
         future.result(timeout=2.0)
     except Exception as exc:
         _safe_stderr(
-            f"[vf-cut] progress warning: {type(exc).__name__}: {exc}"
+            f"[vf_decup] progress warning: {type(exc).__name__}: {exc}"
         )
 
 
@@ -253,7 +253,7 @@ _FIX_HINTS = {
     ),
     "ffmpeg_timeout": (
         "Reduza a duracao/qualidade, feche outros processos ou aumente "
-        "VF_CUT_FFMPEG_TIMEOUT."
+        "VF_DECUP_FFMPEG_TIMEOUT."
     ),
     "render_cancelled": "Outro bloco falhou; corrija o erro e reinicie o export.",
     "media_error": "Leia stderr_tail, corrija o comando/arquivo e repita.",
@@ -3387,7 +3387,7 @@ def _health_impl(
         if work_dir:
             work = Path(work_dir).resolve()
             work.mkdir(parents=True, exist_ok=True)
-            probe_file = work / ".vf_cut_health.tmp"
+            probe_file = work / ".vf_decup_health.tmp"
             probe_file.write_text("ok", encoding="utf-8")
             probe_file.unlink(missing_ok=True)
             result["work_dir"] = str(work)
@@ -3397,7 +3397,7 @@ def _health_impl(
                 shutil.disk_usage(work).free / (1024 * 1024), 1
             )
         else:
-            temp_root = Path(tempfile.mkdtemp(prefix="vf-cut-health-"))
+            temp_root = Path(tempfile.mkdtemp(prefix="vf_decup-health-"))
             result["free_disk_mb"] = round(
                 shutil.disk_usage(temp_root).free / (1024 * 1024), 1
             )
@@ -3420,7 +3420,7 @@ def _health_impl(
             "reason": probe.reason,
         }
         temporary_dir = Path(
-            tempfile.mkdtemp(prefix="vf-cut-health-", dir=temp_root)
+            tempfile.mkdtemp(prefix="vf_decup-health-", dir=temp_root)
         )
         vad_status: dict[str, object] = {"ok": False}
         try:
@@ -3843,7 +3843,7 @@ def cut_health(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="vf-cut-mcp")
+    parser = argparse.ArgumentParser(prog="vf_decup-mcp")
     parser.add_argument(
         "--check",
         action="store_true",

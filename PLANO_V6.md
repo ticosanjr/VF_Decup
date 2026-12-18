@@ -1,6 +1,6 @@
 ## TL;DR
 
-* **Objetivo:** Reescrever do zero o motor interno do `vf-cut` para arquitetura **Word-Atomic v6.0.0** pronta para produção (Whisper batched com overlap seguro + alinhador global MMS-300M com normalização fonética técnica + K-weighted LUFS em NumPy + guarda anti-respiração + preservação de `non_speech_audio` + quantização `round` inteligente com fade seletivo em coarticulação + micro-verify cirúrgico + golden smoke real), mantendo 100% da interface MCP/CLI e dos protocolos de saída `vf_core`/Kdenlive.
+* **Objetivo:** Reescrever do zero o motor interno do `vf_decup` para arquitetura **Word-Atomic v6.0.0** pronta para produção (Whisper batched com overlap seguro + alinhador global MMS-300M com normalização fonética técnica + K-weighted LUFS em NumPy + guarda anti-respiração + preservação de `non_speech_audio` + quantização `round` inteligente com fade seletivo em coarticulação + micro-verify cirúrgico + golden smoke real), mantendo 100% da interface MCP/CLI e dos protocolos de saída `vf_core`/Kdenlive.
 * **Plano:** 7 fases em ordem sequencial (`Fase 1` -> `Fase 7`), mantendo o pacote importável e verde ao final de cada fase.
 * **Critério global de pronto:** `uv run ruff check src tests`, `uv run pytest`, `uv run pytest -m real_media`, artefatos `vf_core`/Kdenlive validados ponta a ponta, `repomix` atualizado e release `6.0.0` concluída com PASS.
 
@@ -16,7 +16,7 @@
 
 ### TL;DR
 
-Audita consumidores de artefatos do `vf-cut` no monorepo, trava `torchaudio` no mesmo índice CUDA do `torch` no `pyproject.toml`/instaladores Windows, atualiza a versão para `6.0.0`, reescreve `models.py` com `WordNode`/`WordGraph`/`SpacingConfig`/`CutPlan` v6.0 e substitui os testes legados. Validação via `uv run pytest tests/test_models.py`.
+Audita consumidores de artefatos do `vf_decup` no monorepo, trava `torchaudio` no mesmo índice CUDA do `torch` no `pyproject.toml`/instaladores Windows, atualiza a versão para `6.0.0`, reescreve `models.py` com `WordNode`/`WordGraph`/`SpacingConfig`/`CutPlan` v6.0 e substitui os testes legados. Validação via `uv run pytest tests/test_models.py`.
 
 **Arquivos:**
 
@@ -24,15 +24,15 @@ Audita consumidores de artefatos do `vf-cut` no monorepo, trava `torchaudio` no 
 | --- | --- | --- |
 | LER | `vf-core/` (`contracts.py`, `envelope.py`, `kdenlive.py`, `video_cache.py`) | Conferir schemas exatos exigidos pelo ecossistema `vf_core` |
 | LER | Demais pacotes MCP irmãos no repositório (busca somente leitura por `cut_aligned_words_path`, `aligned_words.json`, `edited_audio_envelope`, `base_timeline`) | Verificar se algum MCP lê o formato interno de `aligned_words.json` ou campos extras |
-| LER | `vf-cut/pyproject.toml`, `vf-cut/instalar_vf_cut.bat`, `vf-cut/preparar_pasta_vf_cut.bat`, `vf-cut/src/vf_cut/setup_local.py`, `vf-cut/src/vf_cut/models.py` | Inspecionar índices CUDA, versões de `faster-whisper`/`torch` e contratos atuais |
-| EDITAR | `vf-cut/pyproject.toml` | Versão `"6.0.0"`; incluir `torchaudio` em `optional-dependencies.align` no mesmo índice CUDA de `torch`; registrar marker pytest `real_media`; remover entrypoint `vf-cut-benchmark` se existir |
-| EDITAR | `vf-cut/instalar_vf_cut.bat`, `vf-cut/src/vf_cut/setup_local.py` | Garantir instalação/verificação de `torchaudio` na build CUDA (falhar se wheel CPU for instalada com GPU NVIDIA presente) e checagem de `torchaudio.pipelines.MMS_FA` |
-| EDITAR | `vf-cut/src/vf_cut/__init__.py` | Definir `__version__ = "6.0.0"` sem imports pesados |
-| EDITAR | `vf-cut/src/vf_cut/models.py` | Reescrever do zero com `WordNode`, `WordGraph`, `SpacingConfig`, `CutSegment` (`force_fade_in`/`force_fade_out`), `CutPlan` v6.0 (`dropped_word_ids`), campos VFR em `MediaInfo` e helpers racionais |
-| REMOVER | `vf-cut/tests/test_*.py` | Remover testes legados v1–v5 |
-| EDITAR | `vf-cut/tests/conftest.py` | Fixtures compartilhadas (`synthetic_media`, `make_wav_16k`, `make_word_graph`) |
-| CRIAR | `vf-cut/tests/test_models.py` | Testes unitários dos modelos v6.0, conversões racionais, presets e compatibilidade de overrides |
-| NÃO TOCAR | `vf-core/`, módulos de outros MCPs, `vf-cut/src/vf_cut/clips.py`, `vf-cut/src/vf_cut/mcp_server.py` | Protegidos nesta fase |
+| LER | `vf_decup/pyproject.toml`, `vf_decup/instalar_vf_decup.bat`, `vf_decup/preparar_pasta_vf_decup.bat`, `vf_decup/src/vf_decup/setup_local.py`, `vf_decup/src/vf_decup/models.py` | Inspecionar índices CUDA, versões de `faster-whisper`/`torch` e contratos atuais |
+| EDITAR | `vf_decup/pyproject.toml` | Versão `"6.0.0"`; incluir `torchaudio` em `optional-dependencies.align` no mesmo índice CUDA de `torch`; registrar marker pytest `real_media`; remover entrypoint `vf_decup-benchmark` se existir |
+| EDITAR | `vf_decup/instalar_vf_decup.bat`, `vf_decup/src/vf_decup/setup_local.py` | Garantir instalação/verificação de `torchaudio` na build CUDA (falhar se wheel CPU for instalada com GPU NVIDIA presente) e checagem de `torchaudio.pipelines.MMS_FA` |
+| EDITAR | `vf_decup/src/vf_decup/__init__.py` | Definir `__version__ = "6.0.0"` sem imports pesados |
+| EDITAR | `vf_decup/src/vf_decup/models.py` | Reescrever do zero com `WordNode`, `WordGraph`, `SpacingConfig`, `CutSegment` (`force_fade_in`/`force_fade_out`), `CutPlan` v6.0 (`dropped_word_ids`), campos VFR em `MediaInfo` e helpers racionais |
+| REMOVER | `vf_decup/tests/test_*.py` | Remover testes legados v1–v5 |
+| EDITAR | `vf_decup/tests/conftest.py` | Fixtures compartilhadas (`synthetic_media`, `make_wav_16k`, `make_word_graph`) |
+| CRIAR | `vf_decup/tests/test_models.py` | Testes unitários dos modelos v6.0, conversões racionais, presets e compatibilidade de overrides |
+| NÃO TOCAR | `vf-core/`, módulos de outros MCPs, `vf_decup/src/vf_decup/clips.py`, `vf_decup/src/vf_decup/mcp_server.py` | Protegidos nesta fase |
 
 **Contratos e Invariantes:**
 
@@ -72,10 +72,10 @@ Audita consumidores de artefatos do `vf-cut` no monorepo, trava `torchaudio` no 
 **Passos (ordem estrita):**
 
 1. Ler os arquivos de `vf-core/` e buscar referências a `cut_aligned_words_path`, `aligned_words.json`, `edited_audio_envelope` e `base_timeline` nos demais pacotes MCP do repositório; documentar o schema exato exigido em comentário no topo de `models.py`.
-2. Ler `vf-cut/pyproject.toml`, `vf-cut/instalar_vf_cut.bat`, `vf-cut/src/vf_cut/setup_local.py` e checar versões instaladas via `uv run python -c "import faster_whisper, torch; print(faster_whisper.__version__, torch.__version__, torch.cuda.is_available())"`.
-3. Atualizar `vf-cut/pyproject.toml` (`version = "6.0.0"`, `torchaudio` no extra `align` com mesmo índice CUDA de `torch`, marker `real_media`), `vf-cut/instalar_vf_cut.bat` e `vf-cut/src/vf_cut/setup_local.py`.
-4. Atualizar `vf-cut/src/vf_cut/__init__.py` e reescrever `vf-cut/src/vf_cut/models.py`.
-5. Remover todos os `vf-cut/tests/test_*.py` legados, atualizar `vf-cut/tests/conftest.py` e criar `vf-cut/tests/test_models.py`.
+2. Ler `vf_decup/pyproject.toml`, `vf_decup/instalar_vf_decup.bat`, `vf_decup/src/vf_decup/setup_local.py` e checar versões instaladas via `uv run python -c "import faster_whisper, torch; print(faster_whisper.__version__, torch.__version__, torch.cuda.is_available())"`.
+3. Atualizar `vf_decup/pyproject.toml` (`version = "6.0.0"`, `torchaudio` no extra `align` com mesmo índice CUDA de `torch`, marker `real_media`), `vf_decup/instalar_vf_decup.bat` e `vf_decup/src/vf_decup/setup_local.py`.
+4. Atualizar `vf_decup/src/vf_decup/__init__.py` e reescrever `vf_decup/src/vf_decup/models.py`.
+5. Remover todos os `vf_decup/tests/test_*.py` legados, atualizar `vf_decup/tests/conftest.py` e criar `vf_decup/tests/test_models.py`.
 
 **Edge Cases e Erros Previstos:**
 
@@ -86,7 +86,7 @@ Audita consumidores de artefatos do `vf-cut` no monorepo, trava `torchaudio` no 
 
 **Validação (PASS/FAIL):**
 
-* **Comando:** `cd vf-cut && uv run ruff check src/vf_cut/__init__.py src/vf_cut/models.py src/vf_cut/setup_local.py tests/conftest.py tests/test_models.py && uv run pytest tests/test_models.py`
+* **Comando:** `cd vf_decup && uv run ruff check src/vf_decup/__init__.py src/vf_decup/models.py src/vf_decup/setup_local.py tests/conftest.py tests/test_models.py && uv run pytest tests/test_models.py`
 * **PASS:** exit code `0`, zero erros de lint e 100% dos testes passando.
 
 ---
@@ -101,11 +101,11 @@ Substitui as 5 chamadas sequenciais de FFmpeg na análise por 1 extração 16 kH
 
 | Ação | Caminho | Motivo / Delta |
 | --- | --- | --- |
-| LER | `vf-cut/src/vf_cut/acoustic.py`, `vf-cut/src/vf_cut/media.py`, `vf-cut/src/vf_cut/models.py` | Conferir constantes de banda fricativa, wrappers `vf_core` e campos de `MediaInfo` |
-| EDITAR | `vf-cut/src/vf_cut/acoustic.py` | Reescrever motor vetorizado com `expand_word_acoustic_bounds` (anti-respiração) e `snap_coarticulation_cut` |
-| EDITAR | `vf-cut/src/vf_cut/media.py` | Reescrever `ensure_analysis_assets` para 1 FFmpeg + K-weighted LUFS/normalização/RMS/HF em NumPy puro + detecção VFR em `probe_media` |
-| CRIAR | `vf-cut/tests/test_media_acoustic.py` | Testes de anti-respiração, `/s/` final, K-weighted LUFS em NumPy, normalização, detecção VFR e cache |
-| NÃO TOCAR | `vf-cut/src/vf_cut/models.py`, `vf-cut/src/vf_cut/mcp_server.py` | Fronteiras de outras fases |
+| LER | `vf_decup/src/vf_decup/acoustic.py`, `vf_decup/src/vf_decup/media.py`, `vf_decup/src/vf_decup/models.py` | Conferir constantes de banda fricativa, wrappers `vf_core` e campos de `MediaInfo` |
+| EDITAR | `vf_decup/src/vf_decup/acoustic.py` | Reescrever motor vetorizado com `expand_word_acoustic_bounds` (anti-respiração) e `snap_coarticulation_cut` |
+| EDITAR | `vf_decup/src/vf_decup/media.py` | Reescrever `ensure_analysis_assets` para 1 FFmpeg + K-weighted LUFS/normalização/RMS/HF em NumPy puro + detecção VFR em `probe_media` |
+| CRIAR | `vf_decup/tests/test_media_acoustic.py` | Testes de anti-respiração, `/s/` final, K-weighted LUFS em NumPy, normalização, detecção VFR e cache |
+| NÃO TOCAR | `vf_decup/src/vf_decup/models.py`, `vf_decup/src/vf_decup/mcp_server.py` | Fronteiras de outras fases |
 
 **Contratos e Invariantes:**
 
@@ -142,10 +142,10 @@ Substitui as 5 chamadas sequenciais de FFmpeg na análise por 1 extração 16 kH
 
 **Passos (ordem estrita):**
 
-1. Ler `vf-cut/src/vf_cut/acoustic.py` e `vf-cut/src/vf_cut/media.py`.
-2. Reescrever `vf-cut/src/vf_cut/acoustic.py` com regras anti-respiração e proteção seletiva de fricativas.
-3. Reescrever `vf-cut/src/vf_cut/media.py` com `measure_k_weighted_lufs_16k`, `normalize_audio_linear_mem`, 1 única extração FFmpeg, `hf_rms_10ms.npy` e detecção VFR.
-4. Criar `vf-cut/tests/test_media_acoustic.py` cobrindo: respiração 4 kHz com `vad=0.05` antes da palavra não expandida; `/s/` final em `"dados"` expandido; ruído pós-palavra em `"casa"` não expandido; precisão de `measure_k_weighted_lufs_16k` em senoide 1 kHz `-20 dBFS` (deve medir `-20.7 ± 1.0 LUFS`) e atenuação de 30 Hz pelo filtro RLB; áudio mudo sem `NaN`; detecção `is_vfr`; cache hit/miss de `ensure_analysis_assets`.
+1. Ler `vf_decup/src/vf_decup/acoustic.py` e `vf_decup/src/vf_decup/media.py`.
+2. Reescrever `vf_decup/src/vf_decup/acoustic.py` com regras anti-respiração e proteção seletiva de fricativas.
+3. Reescrever `vf_decup/src/vf_decup/media.py` com `measure_k_weighted_lufs_16k`, `normalize_audio_linear_mem`, 1 única extração FFmpeg, `hf_rms_10ms.npy` e detecção VFR.
+4. Criar `vf_decup/tests/test_media_acoustic.py` cobrindo: respiração 4 kHz com `vad=0.05` antes da palavra não expandida; `/s/` final em `"dados"` expandido; ruído pós-palavra em `"casa"` não expandido; precisão de `measure_k_weighted_lufs_16k` em senoide 1 kHz `-20 dBFS` (deve medir `-20.7 ± 1.0 LUFS`) e atenuação de 30 Hz pelo filtro RLB; áudio mudo sem `NaN`; detecção `is_vfr`; cache hit/miss de `ensure_analysis_assets`.
 
 **Edge Cases e Erros Previstos:**
 
@@ -156,7 +156,7 @@ Substitui as 5 chamadas sequenciais de FFmpeg na análise por 1 extração 16 kH
 
 **Validação (PASS/FAIL):**
 
-* **Comando:** `cd vf-cut && uv run ruff check src/vf_cut/acoustic.py src/vf_cut/media.py tests/test_media_acoustic.py && uv run pytest tests/test_models.py tests/test_media_acoustic.py`
+* **Comando:** `cd vf_decup && uv run ruff check src/vf_decup/acoustic.py src/vf_decup/media.py tests/test_media_acoustic.py && uv run pytest tests/test_models.py tests/test_media_acoustic.py`
 * **PASS:** exit code `0`, zero erros de lint e 100% dos testes passando.
 
 ---
@@ -171,12 +171,12 @@ Cria `phonetics.py` (normalização PT-BR/EN/IT para termos técnicos, anos, dec
 
 | Ação | Caminho | Motivo / Delta |
 | --- | --- | --- |
-| LER | `vf-cut/src/vf_cut/asr.py`, `vf-cut/src/vf_cut/aligner.py` | Conferir `build_hotwords`, `sample_clips_for_glossary`, `extract_post_transcript_glossary_candidates` e schema de `aligned_words.json` |
-| CRIAR | `vf-cut/src/vf_cut/phonetics.py` | Normalizador fonético técnico PT-BR/EN/IT para dicionário ASCII do `MMS_FA` |
-| EDITAR | `vf-cut/src/vf_cut/asr.py` | Reescrever para Silero VAD 10 ms + macro-chunks seguros (breath split + overlap `0.50 s` com deduplicação) + Whisper batched + fallback CPU + unload VRAM |
-| EDITAR | `vf-cut/src/vf_cut/aligner.py` | Reescrever para `MMS_FA` em janelas `<= 60 s` com limpeza de VRAM por janela, fallback por confiança/drift e `aligned_words.json` retrocompatível |
-| CRIAR | `vf-cut/tests/test_asr_aligner.py` | Testes de `phonetics`, split de fala contínua > 28 s sem cortar palavras, deduplicação de overlap, Whisper batched/fallback, MMS-300M e cache |
-| NÃO TOCAR | `vf-cut/src/vf_cut/models.py`, `vf-cut/src/vf_cut/acoustic.py`, `vf-cut/src/vf_cut/media.py` | Camadas fechadas |
+| LER | `vf_decup/src/vf_decup/asr.py`, `vf_decup/src/vf_decup/aligner.py` | Conferir `build_hotwords`, `sample_clips_for_glossary`, `extract_post_transcript_glossary_candidates` e schema de `aligned_words.json` |
+| CRIAR | `vf_decup/src/vf_decup/phonetics.py` | Normalizador fonético técnico PT-BR/EN/IT para dicionário ASCII do `MMS_FA` |
+| EDITAR | `vf_decup/src/vf_decup/asr.py` | Reescrever para Silero VAD 10 ms + macro-chunks seguros (breath split + overlap `0.50 s` com deduplicação) + Whisper batched + fallback CPU + unload VRAM |
+| EDITAR | `vf_decup/src/vf_decup/aligner.py` | Reescrever para `MMS_FA` em janelas `<= 60 s` com limpeza de VRAM por janela, fallback por confiança/drift e `aligned_words.json` retrocompatível |
+| CRIAR | `vf_decup/tests/test_asr_aligner.py` | Testes de `phonetics`, split de fala contínua > 28 s sem cortar palavras, deduplicação de overlap, Whisper batched/fallback, MMS-300M e cache |
+| NÃO TOCAR | `vf_decup/src/vf_decup/models.py`, `vf_decup/src/vf_decup/acoustic.py`, `vf_decup/src/vf_decup/media.py` | Camadas fechadas |
 
 **Contratos e Invariantes:**
 
@@ -216,11 +216,11 @@ Cria `phonetics.py` (normalização PT-BR/EN/IT para termos técnicos, anos, dec
 
 **Passos (ordem estrita):**
 
-1. Ler `vf-cut/src/vf_cut/asr.py` e `vf-cut/src/vf_cut/aligner.py`.
-2. Criar `vf-cut/src/vf_cut/phonetics.py`.
-3. Reescrever `vf-cut/src/vf_cut/asr.py` com `build_macro_chunks` (breath split + overlap `0.50 s`), `deduplicate_overlap_words` e `transcribe_audio_batched`.
-4. Reescrever `vf-cut/src/vf_cut/aligner.py` com `MMS_FA` por janela `<= 60 s`, limpeza de VRAM por janela, fallback por confiança/drift e cache.
-5. Criar `vf-cut/tests/test_asr_aligner.py` cobrindo todos os cenários de `phonetics`, fala contínua de `45 s` com e sem pausa de respiração, deduplicação exata na zona de overlap, filtro de alucinação, fallback CUDA->CPU, janelas `> 60 s` no MMS, fallback por confiança/drift e cache.
+1. Ler `vf_decup/src/vf_decup/asr.py` e `vf_decup/src/vf_decup/aligner.py`.
+2. Criar `vf_decup/src/vf_decup/phonetics.py`.
+3. Reescrever `vf_decup/src/vf_decup/asr.py` com `build_macro_chunks` (breath split + overlap `0.50 s`), `deduplicate_overlap_words` e `transcribe_audio_batched`.
+4. Reescrever `vf_decup/src/vf_decup/aligner.py` com `MMS_FA` por janela `<= 60 s`, limpeza de VRAM por janela, fallback por confiança/drift e cache.
+5. Criar `vf_decup/tests/test_asr_aligner.py` cobrindo todos os cenários de `phonetics`, fala contínua de `45 s` com e sem pausa de respiração, deduplicação exata na zona de overlap, filtro de alucinação, fallback CUDA->CPU, janelas `> 60 s` no MMS, fallback por confiança/drift e cache.
 
 **Edge Cases e Erros Previstos:**
 
@@ -231,7 +231,7 @@ Cria `phonetics.py` (normalização PT-BR/EN/IT para termos técnicos, anos, dec
 
 **Validação (PASS/FAIL):**
 
-* **Comando:** `cd vf-cut && uv run ruff check src/vf_cut/phonetics.py src/vf_cut/asr.py src/vf_cut/aligner.py tests/test_asr_aligner.py && uv run pytest tests/test_models.py tests/test_media_acoustic.py tests/test_asr_aligner.py`
+* **Comando:** `cd vf_decup && uv run ruff check src/vf_decup/phonetics.py src/vf_decup/asr.py src/vf_decup/aligner.py tests/test_asr_aligner.py && uv run pytest tests/test_models.py tests/test_media_acoustic.py tests/test_asr_aligner.py`
 * **PASS:** exit code `0`, zero erros de lint e 100% dos testes passando.
 
 ---
@@ -246,12 +246,12 @@ Cria `graph.py` e `reports.py` e reescreve `planner.py` operando sobre sequênci
 
 | Ação | Caminho | Motivo / Delta |
 | --- | --- | --- |
-| LER | `vf-cut/src/vf_cut/planner_reports.py`, `vf-cut/src/vf_cut/planner.py` | Conferir contratos exatos de `EditedTranscript`, `source_transcript`, `edited_audio_envelope` e `build_cut_plan` |
-| CRIAR | `vf-cut/src/vf_cut/graph.py` | Construtor de `WordGraph`, agrupamento em `AtomicClip` e detecção determinística Camada 1 sobre palavras |
-| CRIAR | `vf-cut/src/vf_cut/reports.py` | Geração atômica de `cut_plan.json`, relatórios Markdown/CSV e artefatos `vf_core` |
-| EDITAR | `vf-cut/src/vf_cut/planner.py` | Reescrever planejador Word-Atomic unificado (`WordNode | NonSpeechUnit`), `discard_word_ids`, quantização `round` com guarda de fonema, fades seletivos e gates |
-| CRIAR | `vf-cut/tests/test_graph_planner.py` | Testes de espaçamento, preservação de `non_speech_audio`, `discard_word_ids`, quantização `round` vs `floor/ceil`, `force_fade`, enumerações e artefatos `vf_core` |
-| NÃO TOCAR | `vf-cut/src/vf_cut/clips.py`, `vf-cut/src/vf_cut/planner_reports.py`, `vf-cut/src/vf_cut/mcp_server.py`, `vf-cut/src/vf_cut/cli.py` | Removidos/migrados na Fase 6 para manter integridade entre fases |
+| LER | `vf_decup/src/vf_decup/planner_reports.py`, `vf_decup/src/vf_decup/planner.py` | Conferir contratos exatos de `EditedTranscript`, `source_transcript`, `edited_audio_envelope` e `build_cut_plan` |
+| CRIAR | `vf_decup/src/vf_decup/graph.py` | Construtor de `WordGraph`, agrupamento em `AtomicClip` e detecção determinística Camada 1 sobre palavras |
+| CRIAR | `vf_decup/src/vf_decup/reports.py` | Geração atômica de `cut_plan.json`, relatórios Markdown/CSV e artefatos `vf_core` |
+| EDITAR | `vf_decup/src/vf_decup/planner.py` | Reescrever planejador Word-Atomic unificado (`WordNode | NonSpeechUnit`), `discard_word_ids`, quantização `round` com guarda de fonema, fades seletivos e gates |
+| CRIAR | `vf_decup/tests/test_graph_planner.py` | Testes de espaçamento, preservação de `non_speech_audio`, `discard_word_ids`, quantização `round` vs `floor/ceil`, `force_fade`, enumerações e artefatos `vf_core` |
+| NÃO TOCAR | `vf_decup/src/vf_decup/clips.py`, `vf_decup/src/vf_decup/planner_reports.py`, `vf_decup/src/vf_decup/mcp_server.py`, `vf_decup/src/vf_decup/cli.py` | Removidos/migrados na Fase 6 para manter integridade entre fases |
 
 **Contratos e Invariantes:**
 
@@ -300,11 +300,11 @@ Cria `graph.py` e `reports.py` e reescreve `planner.py` operando sobre sequênci
 
 **Passos (ordem estrita):**
 
-1. Ler `vf-cut/src/vf_cut/planner_reports.py` e `vf-cut/src/vf_cut/planner.py`.
-2. Criar `vf-cut/src/vf_cut/graph.py`.
-3. Criar `vf-cut/src/vf_cut/reports.py`.
-4. Reescrever `vf-cut/src/vf_cut/planner.py` com sequência unificada `WordNode | NonSpeechUnit`, `discard_word_ids`, quantização `round` com guarda de fonema e `force_fade_in`/`force_fade_out`.
-5. Criar `vf-cut/tests/test_graph_planner.py` validando: preservação de `non_speech_audio` (e descarte quando listado em `discard_clip_ids`), espaçamento `word_gap_ms`/`sentence_gap_ms`/`min_cut_silence_ms`, remoção direta por `discard_word_ids` e `excise_ranges`, quantização `round` não invadindo fonema (fallback para `floor`/`ceil` quando necessário), `force_fade_in/out=True` apenas em coarticulação/borda alta, proteção de enumerações, `update_mode="merge"` e schemas `vf_core`.
+1. Ler `vf_decup/src/vf_decup/planner_reports.py` e `vf_decup/src/vf_decup/planner.py`.
+2. Criar `vf_decup/src/vf_decup/graph.py`.
+3. Criar `vf_decup/src/vf_decup/reports.py`.
+4. Reescrever `vf_decup/src/vf_decup/planner.py` com sequência unificada `WordNode | NonSpeechUnit`, `discard_word_ids`, quantização `round` com guarda de fonema e `force_fade_in`/`force_fade_out`.
+5. Criar `vf_decup/tests/test_graph_planner.py` validando: preservação de `non_speech_audio` (e descarte quando listado em `discard_clip_ids`), espaçamento `word_gap_ms`/`sentence_gap_ms`/`min_cut_silence_ms`, remoção direta por `discard_word_ids` e `excise_ranges`, quantização `round` não invadindo fonema (fallback para `floor`/`ceil` quando necessário), `force_fade_in/out=True` apenas em coarticulação/borda alta, proteção de enumerações, `update_mode="merge"` e schemas `vf_core`.
 
 **Edge Cases e Erros Previstos:**
 
@@ -315,7 +315,7 @@ Cria `graph.py` e `reports.py` e reescreve `planner.py` operando sobre sequênci
 
 **Validação (PASS/FAIL):**
 
-* **Comando:** `cd vf-cut && uv run ruff check src/vf_cut/graph.py src/vf_cut/reports.py src/vf_cut/planner.py tests/test_graph_planner.py && uv run pytest tests/test_models.py tests/test_media_acoustic.py tests/test_asr_aligner.py tests/test_graph_planner.py`
+* **Comando:** `cd vf_decup && uv run ruff check src/vf_decup/graph.py src/vf_decup/reports.py src/vf_decup/planner.py tests/test_graph_planner.py && uv run pytest tests/test_models.py tests/test_media_acoustic.py tests/test_asr_aligner.py tests/test_graph_planner.py`
 * **PASS:** exit code `0`, zero erros de lint e 100% dos testes passando.
 
 ---
@@ -330,12 +330,12 @@ Reescreve `verify.py` para auditoria acústica total (< 0,2 s) + ASR cirúrgico 
 
 | Ação | Caminho | Motivo / Delta |
 | --- | --- | --- |
-| LER | `vf-cut/src/vf_cut/verify.py`, `vf-cut/src/vf_cut/nle.py` | Conferir formato de `verify_report.json`/`verify_script.md` e geração de `KdenliveProjectSpec`/`BaseTimeline` |
-| EDITAR | `vf-cut/src/vf_cut/verify.py` | Reescrever para auditoria acústica total + ASR batched cirúrgico em janelas de 3 s (com `full_verify=True` opt-in) |
-| EDITAR | `vf-cut/src/vf_cut/nle.py` | Aplicar fade seletivo de `1` frame em `A1` somente quando `segment.force_fade_in`/`force_fade_out` forem `True` (evitando estalos sem gerar buracos em vales limpos) |
-| EDITAR | `vf-cut/src/vf_cut/planner.py` | Conectar `verify.run_read_only_verify` quando `verify_audio=True` com cache por `plan_signature` |
-| CRIAR | `vf-cut/tests/test_verify_nle.py` | Testes de dead silence, ASR cirúrgico vs `full_verify`, cache, `.kdenlive` com fades seletivos e `BaseTimeline` |
-| NÃO TOCAR | `vf-cut/src/vf_cut/mcp_server.py`, `vf-cut/src/vf_cut/cli.py`, `vf-core/` | Integrados na Fase 6 / biblioteca compartilhada |
+| LER | `vf_decup/src/vf_decup/verify.py`, `vf_decup/src/vf_decup/nle.py` | Conferir formato de `verify_report.json`/`verify_script.md` e geração de `KdenliveProjectSpec`/`BaseTimeline` |
+| EDITAR | `vf_decup/src/vf_decup/verify.py` | Reescrever para auditoria acústica total + ASR batched cirúrgico em janelas de 3 s (com `full_verify=True` opt-in) |
+| EDITAR | `vf_decup/src/vf_decup/nle.py` | Aplicar fade seletivo de `1` frame em `A1` somente quando `segment.force_fade_in`/`force_fade_out` forem `True` (evitando estalos sem gerar buracos em vales limpos) |
+| EDITAR | `vf_decup/src/vf_decup/planner.py` | Conectar `verify.run_read_only_verify` quando `verify_audio=True` com cache por `plan_signature` |
+| CRIAR | `vf_decup/tests/test_verify_nle.py` | Testes de dead silence, ASR cirúrgico vs `full_verify`, cache, `.kdenlive` com fades seletivos e `BaseTimeline` |
+| NÃO TOCAR | `vf_decup/src/vf_decup/mcp_server.py`, `vf_decup/src/vf_decup/cli.py`, `vf-core/` | Integrados na Fase 6 / biblioteca compartilhada |
 
 **Contratos e Invariantes:**
 
@@ -366,11 +366,11 @@ Reescreve `verify.py` para auditoria acústica total (< 0,2 s) + ASR cirúrgico 
 
 **Passos (ordem estrita):**
 
-1. Ler `vf-cut/src/vf_cut/verify.py` e `vf-cut/src/vf_cut/nle.py`.
-2. Reescrever `vf-cut/src/vf_cut/verify.py`.
-3. Atualizar `vf-cut/src/vf_cut/nle.py` aplicando a regra determinística de `fade_in_frames`/`fade_out_frames` baseada em `force_fade_in`/`force_fade_out`.
+1. Ler `vf_decup/src/vf_decup/verify.py` e `vf_decup/src/vf_decup/nle.py`.
+2. Reescrever `vf_decup/src/vf_decup/verify.py`.
+3. Atualizar `vf_decup/src/vf_decup/nle.py` aplicando a regra determinística de `fade_in_frames`/`fade_out_frames` baseada em `force_fade_in`/`force_fade_out`.
 4. Conectar `verify.run_read_only_verify` no `planner.py` (com cache por `plan_signature`).
-5. Criar `vf-cut/tests/test_verify_nle.py` cobrindo: detecção de `dead_silences`, `0` chamadas ASR sem emendas de risco, ASR restrito às janelas mescladas, `full_verify=True`, cache hit/miss, `.kdenlive` com `fade_in_frames=1` em borda `force_fade_in=True` e `0` em vale limpo, clamp em clipe de 2 frames, J/L-cut e `BaseTimeline`.
+5. Criar `vf_decup/tests/test_verify_nle.py` cobrindo: detecção de `dead_silences`, `0` chamadas ASR sem emendas de risco, ASR restrito às janelas mescladas, `full_verify=True`, cache hit/miss, `.kdenlive` com `fade_in_frames=1` em borda `force_fade_in=True` e `0` em vale limpo, clamp em clipe de 2 frames, J/L-cut e `BaseTimeline`.
 
 **Edge Cases e Erros Previstos:**
 
@@ -381,7 +381,7 @@ Reescreve `verify.py` para auditoria acústica total (< 0,2 s) + ASR cirúrgico 
 
 **Validação (PASS/FAIL):**
 
-* **Comando:** `cd vf-cut && uv run ruff check src/vf_cut/verify.py src/vf_cut/nle.py src/vf_cut/planner.py tests/test_verify_nle.py && uv run pytest tests/test_models.py tests/test_media_acoustic.py tests/test_asr_aligner.py tests/test_graph_planner.py tests/test_verify_nle.py`
+* **Comando:** `cd vf_decup && uv run ruff check src/vf_decup/verify.py src/vf_decup/nle.py src/vf_decup/planner.py tests/test_verify_nle.py && uv run pytest tests/test_models.py tests/test_media_acoustic.py tests/test_asr_aligner.py tests/test_graph_planner.py tests/test_verify_nle.py`
 * **PASS:** exit code `0`, zero erros de lint e 100% dos testes passando.
 
 ---
@@ -396,16 +396,16 @@ Conecta as 7 tools MCP e 7 comandos CLI ao motor Word-Atomic v6.0.0, expõe os p
 
 | Ação | Caminho | Motivo / Delta |
 | --- | --- | --- |
-| LER | `vf-cut/src/vf_cut/mcp_server.py`, `vf-cut/src/vf_cut/cli.py` | Preservar 100% das assinaturas MCP/CLI, códigos de erro, cache compartilhado e bridge `vf_core` |
-| EDITAR | `vf-cut/src/vf_cut/mcp_server.py` | Integrar pipeline v6.0.0; adicionar `word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`, `discard_word_ids`, `add_discard_word_ids`, `remove_discard_word_ids`, `full_verify` em `cut_plan`; adicionar `compact: bool = False` em `cut_transcript`; expor `word_id` em `include_words`/`cut_locate_phrase`; emitir `vfr_warning` |
-| EDITAR | `vf-cut/src/vf_cut/cli.py` | Adicionar `--word-gap-ms`, `--sentence-gap-ms`, `--min-cut-silence-ms`, `--edge-guard-ms`, `--discard-word-id`, `--add-discard-word-id`, `--remove-discard-word-id`, `--full-verify` em `plan` e `--compact` em `transcript` |
-| REMOVER | `vf-cut/src/vf_cut/clips.py` | Substituído por `graph.py` |
-| REMOVER | `vf-cut/src/vf_cut/planner_build.py` | Substituído por `planner.py` |
-| REMOVER | `vf-cut/src/vf_cut/planner_gates.py` | Substituído por `graph.py` + `planner.py` |
-| REMOVER | `vf-cut/src/vf_cut/planner_reports.py` | Substituído por `reports.py` |
-| REMOVER | `vf-cut/src/vf_cut/planner_trims.py` | Substituído por `planner.py` |
-| REMOVER | `vf-cut/src/vf_cut/benchmark.py` | Substituído pelo golden smoke na Fase 7 |
-| CRIAR | `vf-cut/tests/test_e2e_mcp_cli.py` | Testes E2E completos das 7 tools MCP, 7 comandos CLI, validadores `vf_core`/Kdenlive e códigos de erro |
+| LER | `vf_decup/src/vf_decup/mcp_server.py`, `vf_decup/src/vf_decup/cli.py` | Preservar 100% das assinaturas MCP/CLI, códigos de erro, cache compartilhado e bridge `vf_core` |
+| EDITAR | `vf_decup/src/vf_decup/mcp_server.py` | Integrar pipeline v6.0.0; adicionar `word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`, `discard_word_ids`, `add_discard_word_ids`, `remove_discard_word_ids`, `full_verify` em `cut_plan`; adicionar `compact: bool = False` em `cut_transcript`; expor `word_id` em `include_words`/`cut_locate_phrase`; emitir `vfr_warning` |
+| EDITAR | `vf_decup/src/vf_decup/cli.py` | Adicionar `--word-gap-ms`, `--sentence-gap-ms`, `--min-cut-silence-ms`, `--edge-guard-ms`, `--discard-word-id`, `--add-discard-word-id`, `--remove-discard-word-id`, `--full-verify` em `plan` e `--compact` em `transcript` |
+| REMOVER | `vf_decup/src/vf_decup/clips.py` | Substituído por `graph.py` |
+| REMOVER | `vf_decup/src/vf_decup/planner_build.py` | Substituído por `planner.py` |
+| REMOVER | `vf_decup/src/vf_decup/planner_gates.py` | Substituído por `graph.py` + `planner.py` |
+| REMOVER | `vf_decup/src/vf_decup/planner_reports.py` | Substituído por `reports.py` |
+| REMOVER | `vf_decup/src/vf_decup/planner_trims.py` | Substituído por `planner.py` |
+| REMOVER | `vf_decup/src/vf_decup/benchmark.py` | Substituído pelo golden smoke na Fase 7 |
+| CRIAR | `vf_decup/tests/test_e2e_mcp_cli.py` | Testes E2E completos das 7 tools MCP, 7 comandos CLI, validadores `vf_core`/Kdenlive e códigos de erro |
 | NÃO TOCAR | `vf-core/` | Biblioteca compartilhada fora do escopo |
 
 **Contratos e Invariantes:**
@@ -441,11 +441,11 @@ Conecta as 7 tools MCP e 7 comandos CLI ao motor Word-Atomic v6.0.0, expõe os p
 
 **Passos (ordem estrita):**
 
-1. Ler `vf-cut/src/vf_cut/mcp_server.py` e `vf-cut/src/vf_cut/cli.py`.
-2. Atualizar `vf-cut/src/vf_cut/mcp_server.py` conectando as 7 tools ao motor v6.0.0, incluindo `word_gap_ms`/`sentence_gap_ms`/`min_cut_silence_ms`/`edge_guard_ms`/`discard_word_ids`/`full_verify`/`compact`/`vfr_warning` e garantindo `merge_mode` exigir `add_discard_word_ids` quando `update_mode="merge"`.
-3. Atualizar `vf-cut/src/vf_cut/cli.py` com as novas flags opcionais.
-4. Remover os 6 módulos legados (`clips.py`, `planner_build.py`, `planner_gates.py`, `planner_reports.py`, `planner_trims.py`, `benchmark.py`) e verificar zero imports órfãos em `vf-cut/src/` e `vf-cut/tests/`.
-5. Criar `vf-cut/tests/test_e2e_mcp_cli.py` cobrindo: fluxo completo MCP + CLI, validação com `vf_core` (`JobState`, `BaseTimeline`, `EditedTranscript`, `validate_kdenlive_file`), preservação de `non_speech_audio`, remoção por `discard_word_ids`, `compact=True`, áudio-only (`hide_v1=True`), `sample_only=True`, `vfr_warning` e erros fail-closed.
+1. Ler `vf_decup/src/vf_decup/mcp_server.py` e `vf_decup/src/vf_decup/cli.py`.
+2. Atualizar `vf_decup/src/vf_decup/mcp_server.py` conectando as 7 tools ao motor v6.0.0, incluindo `word_gap_ms`/`sentence_gap_ms`/`min_cut_silence_ms`/`edge_guard_ms`/`discard_word_ids`/`full_verify`/`compact`/`vfr_warning` e garantindo `merge_mode` exigir `add_discard_word_ids` quando `update_mode="merge"`.
+3. Atualizar `vf_decup/src/vf_decup/cli.py` com as novas flags opcionais.
+4. Remover os 6 módulos legados (`clips.py`, `planner_build.py`, `planner_gates.py`, `planner_reports.py`, `planner_trims.py`, `benchmark.py`) e verificar zero imports órfãos em `vf_decup/src/` e `vf_decup/tests/`.
+5. Criar `vf_decup/tests/test_e2e_mcp_cli.py` cobrindo: fluxo completo MCP + CLI, validação com `vf_core` (`JobState`, `BaseTimeline`, `EditedTranscript`, `validate_kdenlive_file`), preservação de `non_speech_audio`, remoção por `discard_word_ids`, `compact=True`, áudio-only (`hide_v1=True`), `sample_only=True`, `vfr_warning` e erros fail-closed.
 
 **Edge Cases e Erros Previstos:**
 
@@ -456,7 +456,7 @@ Conecta as 7 tools MCP e 7 comandos CLI ao motor Word-Atomic v6.0.0, expõe os p
 
 **Validação (PASS/FAIL):**
 
-* **Comando:** `cd vf-cut && uv run ruff check src tests && uv run pytest -q && uv run vf-cut --version && uv run vf-cut-mcp --check`
+* **Comando:** `cd vf_decup && uv run ruff check src tests && uv run pytest -q && uv run vf_decup --version && uv run vf_decup-mcp --check`
 * **PASS:** exit code `0`, versão `6.0.0`, zero erros de lint, 100% dos testes passando e zero imports órfãos.
 
 ---
@@ -471,17 +471,17 @@ Implementa e executa o golden smoke em mídia real (`@pytest.mark.real_media`) v
 
 | Ação | Caminho | Motivo / Delta |
 | --- | --- | --- |
-| LER | `vf-cut/README.md`, `vf-cut/AGENTS.md` | Atualizar documentação para v6.0.0 |
+| LER | `vf_decup/README.md`, `vf_decup/AGENTS.md` | Atualizar documentação para v6.0.0 |
 | LER | Raiz do repositório (`repomix.config.*`, `Makefile`, scripts de release, `.github/workflows/`, tags git) | Confirmar comandos exatos de `repomix` e release sem inventar flags |
-| CRIAR | `vf-cut/tests/test_real_media_golden.py` | Golden smoke opt-in em mídia real (`@pytest.mark.real_media`) validando pipeline completo em GPU/CPU, VRAM e `melt` |
-| EDITAR | `vf-cut/README.md`, `vf-cut/AGENTS.md` | Documentar Word-Atomic v6.0.0, parâmetros simples de espaçamento, `discard_word_ids`, `compact=True`, `torchaudio` CUDA e `pytest -m real_media` |
+| CRIAR | `vf_decup/tests/test_real_media_golden.py` | Golden smoke opt-in em mídia real (`@pytest.mark.real_media`) validando pipeline completo em GPU/CPU, VRAM e `melt` |
+| EDITAR | `vf_decup/README.md`, `vf_decup/AGENTS.md` | Documentar Word-Atomic v6.0.0, parâmetros simples de espaçamento, `discard_word_ids`, `compact=True`, `torchaudio` CUDA e `pytest -m real_media` |
 | NÃO TOCAR | `vf-core/` | Biblioteca compartilhada fora do escopo |
 
 **Contratos e Invariantes:**
 
 * `test_real_media_golden.py`:
 * Decorado com `@pytest.mark.real_media` (excluído da suíte rápida padrão por `addopts` ou seleção explícita `-m real_media`).
-* Resolução de mídia de teste: usa `VF_CUT_GOLDEN_VIDEO` se definido e existente; senão gera MP4 sintético de fala via FFmpeg `flite` com pausas conhecidas de `0.8 s` e `1.5 s` (ou usa vídeo em `TesteRapido/` se presente).
+* Resolução de mídia de teste: usa `VF_DECUP_GOLDEN_VIDEO` se definido e existente; senão gera MP4 sintético de fala via FFmpeg `flite` com pausas conhecidas de `0.8 s` e `1.5 s` (ou usa vídeo em `TesteRapido/` se presente).
 * Asserções obrigatórias:
 * `cut_health()` -> `ok == True`, `aligner.forward_ok == True`, `vad_ok == True`.
 * `cut_analyze()` -> `ok == True`, `torch.cuda.max_memory_allocated() < 10.5 * 1024**3` quando CUDA ativo.
@@ -495,21 +495,21 @@ Implementa e executa o golden smoke em mídia real (`@pytest.mark.real_media`) v
 
 **Passos (ordem estrita):**
 
-1. Ler `vf-cut/README.md` e `vf-cut/AGENTS.md`.
-2. Criar `vf-cut/tests/test_real_media_golden.py`.
-3. Atualizar `vf-cut/README.md` e `vf-cut/AGENTS.md` para a v6.0.0.
-4. Executar lint + suíte rápida (`cd vf-cut && uv run ruff check src tests && uv run pytest -m "not real_media" -q`) e o golden smoke real (`cd vf-cut && uv run pytest -m real_media -s`).
+1. Ler `vf_decup/README.md` e `vf_decup/AGENTS.md`.
+2. Criar `vf_decup/tests/test_real_media_golden.py`.
+3. Atualizar `vf_decup/README.md` e `vf_decup/AGENTS.md` para a v6.0.0.
+4. Executar lint + suíte rápida (`cd vf_decup && uv run ruff check src tests && uv run pytest -m "not real_media" -q`) e o golden smoke real (`cd vf_decup && uv run pytest -m real_media -s`).
 5. Inspecionar a raiz do repositório (`repomix.config.*`, `Makefile`, scripts `.bat`/`.sh`/`.py`, `.github/workflows/` e `git tag --sort=-creatordate | head -n 10`) para identificar os comandos exatos de `repomix` e do fluxo de release configurados no projeto.
 6. Executar o `repomix` conforme a configuração encontrada para gerar/atualizar o empacotamento da versão `6.0.0`.
 7. Executar o fluxo de release configurado no repositório para a versão `6.0.0` (build, changelog/artefatos, commit, tag e publicação conforme definido no projeto; não inventar flags nem pular etapas).
 
 **Edge Cases e Erros Previstos:**
 
-* `pytest -m real_media` sem `VF_CUT_GOLDEN_VIDEO`, sem `TesteRapido/` e sem filtro `flite` no FFmpeg -> falha explícita instruindo definir `VF_CUT_GOLDEN_VIDEO=<caminho.mp4>`.
+* `pytest -m real_media` sem `VF_DECUP_GOLDEN_VIDEO`, sem `TesteRapido/` e sem filtro `flite` no FFmpeg -> falha explícita instruindo definir `VF_DECUP_GOLDEN_VIDEO=<caminho.mp4>`.
 * Pico de VRAM `>= 10.5 GiB` -> falha o golden smoke imediatamente para impedir regressão de OOM em GPUs de 12 GB.
 * Script/workflow de `repomix` ou release ausente ou falhando -> acionar Circuit Breaker reportando arquivo, causa e output bruto.
 
 **Validação (PASS/FAIL):**
 
-* **Comando:** `cd vf-cut && uv run ruff check src tests && uv run pytest -m "not real_media" -q && uv run pytest -m real_media -q && uv run vf-cut --version && uv run vf-cut-mcp --check` + verificação do artefato `repomix` gerado em disco (existente e não vazio) + confirmação de conclusão sem erros do fluxo de release `v6.0.0` do repositório.
+* **Comando:** `cd vf_decup && uv run ruff check src tests && uv run pytest -m "not real_media" -q && uv run pytest -m real_media -q && uv run vf_decup --version && uv run vf_decup-mcp --check` + verificação do artefato `repomix` gerado em disco (existente e não vazio) + confirmação de conclusão sem erros do fluxo de release `v6.0.0` do repositório.
 * **PASS:** exit code `0` em todos os comandos, versão `6.0.0`, 100% dos testes (unitários, E2E e `real_media`) passando, artefato `repomix` atualizado em disco e release `v6.0.0` concluída.
