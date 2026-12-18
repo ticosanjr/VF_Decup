@@ -93,6 +93,7 @@ from .models import (
     CutPlan,
     DiscardRange,
     WordGraph,
+    WordNode,
 )
 
 Aggressiveness = Literal["relaxed", "balanced", "tight"]
@@ -289,8 +290,8 @@ _FIX_HINTS = {
         "confira FFmpeg/flite e rode cut_health novamente."
     ),
     "incomplete_transcript_read": (
-        "Leia 100% dos blocos com cut_transcript(limit=40, overlap=5) "
-        "antes de chamar cut_plan."
+        "Leia o transcript com cut_transcript(compact=True) ou "
+        "decup_review(work_dir) antes de chamar cut_plan."
     ),
     "render_gate_failed": (
         "Verifique frames/duracao do preview e o plano de corte."
@@ -578,8 +579,9 @@ def _incomplete_read_payload(
         "unread_count": len(missing),
         "next_unread_offset": next_offset,
         "fix_hint": (
-            "Leia 100% dos blocos com "
-            f"cut_transcript(offset={next_offset}, limit=40, overlap=5) "
+            "Leia o restante com cut_transcript(offset="
+            f"{next_offset}, limit=40, overlap=5) ou use "
+            "cut_transcript(compact=True) / decup_review(work_dir) "
             "antes de chamar cut_plan."
         ),
     }
@@ -888,6 +890,17 @@ def _analyze_impl(
     video = Path(video_path).resolve()
     if not video.is_file():
         raise FileNotFoundError(f"video not found: {video}")
+    if asr_backend != "faster_whisper":
+        return {
+            "ok": False,
+            "tool": "cut_analyze",
+            "error_code": "validation_error",
+            "error": (
+                f"unsupported asr_backend: {asr_backend!r}; "
+                "only 'faster_whisper' is supported"
+            ),
+            "fix_hint": _FIX_HINTS["validation_error"],
+        }
     if str(work_dir).strip():
         work = Path(work_dir).resolve()
     elif _shared_cache_enabled():
@@ -1119,6 +1132,9 @@ def _analyze_impl(
             glossary=glossary_terms,
             topic=topic,
             initial_prompt=resolved_prompt,
+            vad_threshold=vad_threshold,
+            non_speech_min_sec=non_speech_min_sec,
+            non_speech_min_db=non_speech_min_db,
         )
     finally:
         unload_asr_models()
@@ -1150,6 +1166,10 @@ def _analyze_impl(
         media_samples=max(1, int(info.duration_samples)),
         hotwords=hotwords_used,
         av_start_offset_sec=_av_start_offset_sec(info),
+    )
+    aligner.write_compat_aligned_words(
+        work / "aligned_words.json",
+        graph.words,
     )
     clips_payload = [
         clip.model_dump(mode="json") for clip in graph.clips
@@ -1434,6 +1454,31 @@ def _word_id_lookup_for_work(work: Path) -> dict[tuple[int, int], int]:
     }
 
 
+def _resolve_word_id_and_index(
+    word: dict[str, object],
+    position: int,
+    clip_id: int | None,
+    word_id_lookup: dict[tuple[int, int], int] | None,
+) -> tuple[int, int]:
+    raw_index = word.get("index", position)
+    if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+        word_index = position
+    else:
+        word_index = raw_index
+    raw_word_id = word.get("word_id")
+    if isinstance(raw_word_id, int) and not isinstance(raw_word_id, bool):
+        word_id = raw_word_id
+    elif (
+        word_id_lookup is not None
+        and clip_id is not None
+        and (clip_id, word_index) in word_id_lookup
+    ):
+        word_id = word_id_lookup[(clip_id, word_index)]
+    else:
+        word_id = word_index
+    return word_id, word_index
+
+
 def _compact_clip_words(
     clip: dict[str, object],
     word_id_lookup: dict[tuple[int, int], int] | None = None,
@@ -1451,26 +1496,16 @@ def _compact_clip_words(
     for index, word in enumerate(words):
         if not isinstance(word, dict):
             continue
-        raw_index = word.get("index", index)
-        if isinstance(raw_index, bool) or not isinstance(raw_index, int):
-            word_index = index
-        else:
-            word_index = raw_index
-        raw_word_id = word.get("word_id")
-        if isinstance(raw_word_id, int) and not isinstance(raw_word_id, bool):
-            word_id = raw_word_id
-        elif (
-            word_id_lookup is not None
-            and clip_id is not None
-            and (clip_id, word_index) in word_id_lookup
-        ):
-            word_id = word_id_lookup[(clip_id, word_index)]
-        else:
-            word_id = word_index
+        word_id, word_index = _resolve_word_id_and_index(
+            word,
+            index,
+            clip_id,
+            word_id_lookup,
+        )
         compact.append(
             {
                 "word_id": word_id,
-                "index": raw_index,
+                "index": word_index,
                 "word": word.get("text", ""),
                 "start_sec": int(word.get("start_sample", 0)) / SAMPLE_RATE,
                 "end_sec": int(word.get("end_sample", 0)) / SAMPLE_RATE,
@@ -1486,16 +1521,72 @@ _NUMBERED_WORDS_MAX = 80
 _COMPACT_TRANSCRIPT_MAX_CLIPS = 2000
 
 
-def _compact_transcript_clip(clip: dict[str, object]) -> dict[str, object]:
+def _word_ids_text(
+    clip: dict[str, object],
+    word_id_lookup: dict[tuple[int, int], int] | None,
+) -> str:
+    words = clip.get("words", [])
+    if not isinstance(words, list):
+        return ""
+    clip_id_raw = clip.get("clip_id")
+    clip_id = (
+        int(clip_id_raw)
+        if isinstance(clip_id_raw, int) and not isinstance(clip_id_raw, bool)
+        else None
+    )
+    entries: list[str] = []
+    for position, word in enumerate(words):
+        if not isinstance(word, dict):
+            continue
+        text = str(word.get("text", "")).strip()
+        if not text:
+            continue
+        word_id, _ = _resolve_word_id_and_index(
+            word,
+            position,
+            clip_id,
+            word_id_lookup,
+        )
+        entries.append(f"{word_id}:{text}")
+        if len(entries) >= _NUMBERED_WORDS_MAX:
+            break
+    return " ".join(entries)
+
+
+def _compact_transcript_clip(
+    clip: dict[str, object],
+    word_id_lookup: dict[tuple[int, int], int] | None = None,
+) -> dict[str, object]:
     flags = clip.get("flags", [])
     if not isinstance(flags, list):
         flags = []
     start_sample = int(clip.get("start_sample", 0))
     end_sample = int(clip.get("end_sample", start_sample))
+    clip_id_raw = clip.get("clip_id")
+    clip_id = (
+        int(clip_id_raw)
+        if isinstance(clip_id_raw, int) and not isinstance(clip_id_raw, bool)
+        else None
+    )
+    words = clip.get("words", [])
+    clip_word_ids: list[int] = []
+    if isinstance(words, list):
+        for position, word in enumerate(words):
+            if not isinstance(word, dict):
+                continue
+            word_id, _ = _resolve_word_id_and_index(
+                word,
+                position,
+                clip_id,
+                word_id_lookup,
+            )
+            clip_word_ids.append(word_id)
     item: dict[str, object] = {
         "id": clip.get("clip_id"),
         "t0": round(start_sample / SAMPLE_RATE, 3),
         "t1": round(end_sample / SAMPLE_RATE, 3),
+        "w0": clip_word_ids[0] if clip_word_ids else None,
+        "w1": clip_word_ids[-1] if clip_word_ids else None,
         "text": str(clip.get("text", "") or ""),
         "flags": flags,
         "rg": clip.get("retake_group"),
@@ -1504,6 +1595,7 @@ def _compact_transcript_clip(clip: dict[str, object]) -> dict[str, object]:
         numbered = _numbered_words(clip)
         if numbered:
             item["numbered_words"] = numbered
+        item["word_ids_text"] = _word_ids_text(clip, word_id_lookup)
     return item
 
 
@@ -1548,7 +1640,7 @@ def _transcript_impl(
     transcript = _load_transcript(work)
     clips_payload = transcript.get("clips")
     word_id_lookup = (
-        _word_id_lookup_for_work(work) if include_words else None
+        _word_id_lookup_for_work(work) if include_words or compact else None
     )
     if isinstance(clips_payload, list):
         total = len(clips_payload)
@@ -1572,7 +1664,9 @@ def _transcript_impl(
                 flags = clip.get("flags", [])
                 if isinstance(flags, list) and "FILLER" in flags:
                     filler_count += 1
-                compact_all.append(_compact_transcript_clip(clip))
+                compact_all.append(
+                    _compact_transcript_clip(clip, word_id_lookup)
+                )
             all_ids = _clip_ids_from_transcript(transcript)
             if only_flagged:
                 _state = _read_state(work)
@@ -1895,6 +1989,7 @@ def _plan_impl_core(
     min_cut_silence_ms: int | None = None,
     edge_guard_ms: int | None = None,
     full_verify: bool = False,
+    crossfade_ms: int | None = None,
 ) -> dict[str, object]:
     del align_scope
     if update_mode == "merge" and confirm_verify_clip_ids:
@@ -1953,6 +2048,7 @@ def _plan_impl_core(
     if require_full_read and not dry_run:
         blocked = _incomplete_read_payload(work)
         if blocked is not None:
+            blocked["protocol_version"] = "2.0"
             return blocked
     ranges = (
         None
@@ -2016,6 +2112,23 @@ def _plan_impl_core(
         force_verify=force_verify,
         full_verify=full_verify,
     )
+    if crossfade_ms is not None:
+        if not 0 <= int(crossfade_ms) <= 50:
+            raise ValueError("crossfade_ms must be in 0..50")
+        updated_spacing = plan.spacing.model_copy(
+            update={"crossfade_ms": int(crossfade_ms)}
+        )
+        if updated_spacing != plan.spacing:
+            plan = plan.model_copy(update={"spacing": updated_spacing})
+            if not dry_run:
+                _write_json_atomic(
+                    work / "cut_plan.json",
+                    plan.model_dump(mode="json"),
+                )
+                write_text_atomic(
+                    work / "cut_audit.md",
+                    reports._render_audit(plan),
+                )
     if verify_progress is not None and not dry_run:
         verify_progress.done("ok")
     auto_apply_replaced_saved_plan = False
@@ -2136,6 +2249,8 @@ def _plan_impl_core(
     }
     payload: dict[str, object] = {
         "ok": True,
+        "protocol_version": "2.0",
+        "spacing_applied": plan.spacing.model_dump(mode="json"),
         "dry_run": dry_run,
         "profile_used": plan.aggressiveness,
         "verify_summary": (
@@ -2259,6 +2374,459 @@ def _plan_impl(
         ):
             raise
         return _plan_error_payload(exc)
+
+
+def _review_suggested_action(
+    flag: str,
+    clip_id: int,
+    word_ids: Sequence[int],
+) -> dict[str, object]:
+    if flag in {"HALLUCINATION", "ABORTED"}:
+        return {"action": "drop_clip_ids", "clip_ids": [clip_id]}
+    if flag in {"INTERNAL_STUTTER", "EMPTY_ASR_CHECK"}:
+        return {"action": "drop_word_ids", "word_ids": list(word_ids)}
+    if flag in {"RETAKE_CANDIDATE", "INTERNAL_RESTART"}:
+        return {
+            "action": "review_retake",
+            "clip_ids": [clip_id],
+            "word_ids": list(word_ids),
+        }
+    if flag == "FILLER":
+        return {"action": "review_filler", "clip_ids": [clip_id]}
+    return {
+        "action": "review",
+        "clip_ids": [clip_id],
+        "word_ids": list(word_ids),
+    }
+
+
+def _review_impl(
+    work_dir: str,
+    include_clean_words: bool = False,
+) -> dict[str, object]:
+    """Protocol v2: one-call transcript review with global word IDs."""
+    work = Path(work_dir).resolve()
+    transcript = _load_transcript(work)
+    graph = _load_work_graph(work)
+    if graph is None:
+        raise FileNotFoundError(
+            f"word_graph.json not found in {work}; run cut_analyze first"
+        )
+    raw_clips = transcript.get("clips")
+    if not isinstance(raw_clips, list):
+        raise ValueError("transcript.json clips must be a list")
+    graph_clips = {clip.clip_id: clip for clip in graph.clips}
+    words_by_clip: dict[int, list[WordNode]] = {}
+    for word in sorted(
+        graph.words,
+        key=lambda item: (item.clip_id, item.index_in_clip, item.word_id),
+    ):
+        words_by_clip.setdefault(word.clip_id, []).append(word)
+    word_id_lookup = {
+        (node.clip_id, node.index_in_clip): node.word_id
+        for node in graph.words
+    }
+    clip_payloads: list[dict[str, object]] = []
+    editorial_candidates: list[dict[str, object]] = []
+    editorial_counts: dict[str, int] = {}
+    for raw in raw_clips:
+        if not isinstance(raw, dict):
+            continue
+        clip_id_raw = raw.get("clip_id")
+        if isinstance(clip_id_raw, bool) or not isinstance(clip_id_raw, int):
+            continue
+        clip_id = clip_id_raw
+        graph_clip = graph_clips.get(clip_id)
+        kind = str(
+            raw.get("kind")
+            or (graph_clip.kind if graph_clip is not None else "speech")
+        )
+        raw_start = raw.get("start_sample")
+        raw_end = raw.get("end_sample")
+        start_sample = int(
+            raw_start
+            if isinstance(raw_start, int) and not isinstance(raw_start, bool)
+            else (graph_clip.start_sample if graph_clip is not None else 0)
+        )
+        end_sample = int(
+            raw_end
+            if isinstance(raw_end, int) and not isinstance(raw_end, bool)
+            else (graph_clip.end_sample if graph_clip is not None else start_sample)
+        )
+        clip_words = words_by_clip.get(clip_id, [])
+        word_items: list[dict[str, object]] = []
+        word_ids: list[int] = []
+        if clip_words:
+            for word in clip_words:
+                word_ids.append(word.word_id)
+                word_items.append(
+                    {
+                        "word_id": word.word_id,
+                        "index": word.index_in_clip,
+                        "word": word.text,
+                        "start_sec": round(
+                            word.acoustic_start_sample / SAMPLE_RATE,
+                            3,
+                        ),
+                        "end_sec": round(
+                            word.acoustic_end_sample / SAMPLE_RATE,
+                            3,
+                        ),
+                        "flags": list(word.flags),
+                    }
+                )
+        else:
+            raw_words = raw.get("words")
+            if isinstance(raw_words, list):
+                for position, item in enumerate(raw_words):
+                    if not isinstance(item, dict):
+                        continue
+                    word_id, word_index = _resolve_word_id_and_index(
+                        item,
+                        position,
+                        clip_id,
+                        word_id_lookup,
+                    )
+                    word_ids.append(word_id)
+                    word_items.append(
+                        {
+                            "word_id": word_id,
+                            "index": word_index,
+                            "word": str(item.get("text", "")),
+                            "start_sec": round(
+                                int(item.get("start_sample", 0)) / SAMPLE_RATE,
+                                3,
+                            ),
+                            "end_sec": round(
+                                int(item.get("end_sample", 0)) / SAMPLE_RATE,
+                                3,
+                            ),
+                            "flags": [],
+                        }
+                    )
+        clip_flags: list[str] = []
+        raw_flags = raw.get("flags")
+        if isinstance(raw_flags, list):
+            for flag in raw_flags:
+                if (
+                    isinstance(flag, str)
+                    and flag
+                    and flag not in clip_flags
+                ):
+                    clip_flags.append(flag)
+        if graph_clip is not None:
+            for flag in graph_clip.flags:
+                if flag not in clip_flags:
+                    clip_flags.append(flag)
+        retake_group = raw.get("retake_group")
+        if retake_group is None and graph_clip is not None:
+            retake_group = graph_clip.retake_group
+        text = str(
+            raw.get("text")
+            or (graph_clip.text if graph_clip is not None else "")
+        )
+        clip_payload: dict[str, object] = {
+            "id": clip_id,
+            "kind": kind,
+            "t0": round(start_sample / SAMPLE_RATE, 3),
+            "t1": round(end_sample / SAMPLE_RATE, 3),
+            "w0": word_ids[0] if word_ids else None,
+            "w1": word_ids[-1] if word_ids else None,
+            "text": text,
+            "flags": clip_flags,
+            "rg": retake_group,
+        }
+        all_flags = list(dict.fromkeys(clip_flags))
+        for item in word_items:
+            item_flags = item.get("flags")
+            if not isinstance(item_flags, list):
+                continue
+            for flag in item_flags:
+                if isinstance(flag, str) and flag and flag not in all_flags:
+                    all_flags.append(flag)
+        if include_clean_words or all_flags:
+            clip_payload["words"] = word_items
+        clip_payloads.append(clip_payload)
+        for flag in clip_flags:
+            editorial_counts[flag] = editorial_counts.get(flag, 0) + 1
+        for flag in all_flags:
+            if flag == "NON_SPEECH_AUDIO":
+                continue
+            flagged_word_ids = [
+                int(item["word_id"])
+                for item in word_items
+                if isinstance(item.get("flags"), list)
+                and flag in item["flags"]
+            ]
+            if not flagged_word_ids:
+                flagged_word_ids = list(word_ids)
+            editorial_candidates.append(
+                {
+                    "kind": flag.lower(),
+                    "clip_ids": [clip_id],
+                    "word_ids": flagged_word_ids,
+                    "snippet": text.strip(),
+                    "suggested_action": _review_suggested_action(
+                        flag,
+                        clip_id,
+                        flagged_word_ids,
+                    ),
+                }
+            )
+    all_ids = sorted(_clip_ids_from_transcript(transcript))
+    read_progress = _record_read_state(work, transcript, all_ids, None)
+    raw_duration = transcript.get("duration_sec")
+    duration_sec = (
+        float(raw_duration)
+        if isinstance(raw_duration, (int, float))
+        and not isinstance(raw_duration, bool)
+        and float(raw_duration) > 0
+        else graph.duration_samples / SAMPLE_RATE
+    )
+    return {
+        "ok": True,
+        "protocol_version": "2.0",
+        "work_dir": str(work),
+        "total_clips": len(clip_payloads),
+        "total_words": len(graph.words),
+        "duration_sec": duration_sec,
+        "clips": clip_payloads,
+        "editorial_candidates": editorial_candidates,
+        "editorial_counts": editorial_counts,
+        "read_progress": read_progress,
+    }
+
+
+def _apply_impl(
+    work_dir: str,
+    *,
+    aggressiveness: Aggressiveness = "tight",
+    word_gap_ms: int | None = None,
+    sentence_gap_ms: int | None = None,
+    min_cut_silence_ms: int | None = None,
+    edge_guard_ms: int | None = None,
+    crossfade_ms: int | None = None,
+    cut_mode: CutMode = "hard",
+    cut_offset_ms: int = 120,
+    drop_word_ids: list[int] | None = None,
+    keep_word_ids: list[int] | None = None,
+    drop_clip_ids: list[int] | None = None,
+    keep_clip_ids: list[int] | None = None,
+    confirm_drop_clip_ids: list[int] | None = None,
+    confirm_verify_clip_ids: list[int] | None = None,
+    trim_clips: list[dict[str, object]] | None = None,
+    discard_ranges: list[dict[str, object]] | None = None,
+    mode: Literal["merge", "replace"] = "merge",
+    auto_clean: bool = True,
+    verify: bool = True,
+    full_verify: bool = False,
+    dry_run: bool = False,
+) -> dict[str, object]:
+    """Protocol v2: translate declarative IDs into ``_plan_impl``."""
+    work = Path(work_dir).resolve()
+    merge = mode == "merge"
+    drop_words = [int(item) for item in (drop_word_ids or [])]
+    keep_words = [int(item) for item in (keep_word_ids or [])]
+    drop_clips = [int(item) for item in (drop_clip_ids or [])]
+    keep_clips = [int(item) for item in (keep_clip_ids or [])]
+    confirm_drops = [int(item) for item in (confirm_drop_clip_ids or [])]
+    confirm_verifies = [
+        int(item) for item in (confirm_verify_clip_ids or [])
+    ]
+    payload = _plan_impl(
+        work_dir=str(work),
+        aggressiveness=aggressiveness,
+        cut_mode=cut_mode,
+        cut_offset_ms=cut_offset_ms,
+        handle_check=True,
+        max_pause_ms=None,
+        min_silence_ms=None,
+        pad_before_ms=None,
+        pad_after_ms=None,
+        auto_drop_hallucinations=True,
+        auto_drop_retakes=False,
+        dry_run=dry_run,
+        discard_ranges=discard_ranges,
+        discard_clip_ids=None if merge else (drop_clips or None),
+        discard_word_ids=None if merge else (drop_words or None),
+        add_discard_word_ids=drop_words if merge else None,
+        remove_discard_word_ids=keep_words,
+        confirm_keep_clip_ids=None,
+        update_mode=mode,
+        add_discard_clip_ids=drop_clips if merge else None,
+        remove_discard_clip_ids=None,
+        add_confirm_keep_clip_ids=keep_clips,
+        require_full_read=not (work / "word_graph.json").is_file(),
+        trim_clips=None if merge else trim_clips,
+        add_trim_clips=trim_clips if merge else None,
+        remove_trim_clip_ids=None,
+        confirm_drop_clip_ids=None if merge else (confirm_drops or None),
+        add_confirm_drop_clip_ids=confirm_drops if merge else None,
+        confirm_verify_clip_ids=None if merge else (confirm_verifies or None),
+        add_confirm_verify_clip_ids=confirm_verifies if merge else None,
+        inspect_long_gaps=True,
+        require_trim_words=True,
+        verify_audio=verify,
+        auto_apply_safe_actions=auto_clean,
+        full_verify=full_verify,
+        word_gap_ms=word_gap_ms,
+        sentence_gap_ms=sentence_gap_ms,
+        min_cut_silence_ms=min_cut_silence_ms,
+        edge_guard_ms=edge_guard_ms,
+        crossfade_ms=crossfade_ms,
+    )
+    payload.setdefault("protocol_version", "2.0")
+    return payload
+
+
+def _run_impl(
+    video_path: str,
+    work_dir: str = "",
+    output_dir: str = "",
+    *,
+    language: str = "pt",
+    model_size: str = "large-v3",
+    glossary: list[str] | None = None,
+    topic: str = "",
+    channel_profile: str = "",
+    aggressiveness: Aggressiveness = "tight",
+    word_gap_ms: int | None = None,
+    sentence_gap_ms: int | None = None,
+    min_cut_silence_ms: int | None = None,
+    edge_guard_ms: int | None = None,
+    cut_mode: CutMode = "hard",
+    targets: list[ExportTarget] | None = None,
+    auto_clean: bool = True,
+    verify: bool = True,
+    full_verify: bool = False,
+    force: bool = False,
+) -> dict[str, object]:
+    """Protocol v2: analyze -> plan -> optional export in one shot."""
+    analyze = _analyze_impl(
+        video_path,
+        work_dir,
+        language=language,
+        model_size=model_size,
+        force=force,
+        glossary=glossary,
+        topic=topic,
+        channel_profile=channel_profile,
+    )
+    if analyze.get("ok") is not True:
+        return {
+            "ok": False,
+            "protocol_version": "2.0",
+            "status": "analyze_failed",
+            "stage_stopped": "analyze",
+            "error_code": analyze.get("error_code", "analysis_failed"),
+            "error": analyze.get("error"),
+            "fix_hint": analyze.get("fix_hint"),
+            "work_dir": analyze.get("work_dir", work_dir),
+            "analyze": analyze,
+            "plan": None,
+            "review": None,
+            "export": None,
+            "next_step": None,
+        }
+    actual_work = Path(str(analyze.get("work_dir") or work_dir)).resolve()
+    transcript = _load_transcript(actual_work)
+    _record_read_state(
+        actual_work,
+        transcript,
+        sorted(_clip_ids_from_transcript(transcript)),
+        None,
+    )
+    plan = _plan_impl(
+        work_dir=str(actual_work),
+        aggressiveness=aggressiveness,
+        cut_mode=cut_mode,
+        cut_offset_ms=120,
+        handle_check=True,
+        max_pause_ms=None,
+        min_silence_ms=None,
+        pad_before_ms=None,
+        pad_after_ms=None,
+        auto_drop_hallucinations=True,
+        auto_drop_retakes=False,
+        dry_run=False,
+        require_full_read=False,
+        auto_apply_safe_actions=auto_clean,
+        verify_audio=verify,
+        full_verify=full_verify,
+        word_gap_ms=word_gap_ms,
+        sentence_gap_ms=sentence_gap_ms,
+        min_cut_silence_ms=min_cut_silence_ms,
+        edge_guard_ms=edge_guard_ms,
+    )
+    if plan.get("ok") is not True:
+        review = _review_impl(str(actual_work))
+        return {
+            "ok": False,
+            "protocol_version": "2.0",
+            "status": "plan_failed",
+            "stage_stopped": "plan",
+            "error_code": plan.get("error_code", "planner_error"),
+            "error": plan.get("error"),
+            "fix_hint": plan.get("fix_hint"),
+            "work_dir": str(actual_work),
+            "analyze": analyze,
+            "plan": plan,
+            "review": review,
+            "export": None,
+            "next_step": (
+                "Corrija o plano com decup_apply(work_dir=...) e tente novamente."
+            ),
+        }
+    can_export = plan.get("export_blocked") is False and (
+        not verify or plan.get("verify_passed") is True
+    )
+    if not can_export:
+        review = _review_impl(str(actual_work))
+        blocking = plan.get("blocking_reasons")
+        return {
+            "ok": True,
+            "protocol_version": "2.0",
+            "status": "needs_review",
+            "stage_stopped": "plan",
+            "work_dir": str(actual_work),
+            "analyze": analyze,
+            "plan": plan,
+            "review": review,
+            "export": None,
+            "blocking_reasons": (
+                list(blocking) if isinstance(blocking, list) else []
+            ),
+            "next_step": (
+                "Há pendências editoriais/verify. Ajuste com "
+                "decup_apply(work_dir=...) e finalize com "
+                "cut_export(work_dir=..., targets=...)."
+            ),
+        }
+    export = _export_impl(
+        str(actual_work),
+        output_dir,
+        list(targets) if targets is not None else None,
+        False,
+        require_verify=verify,
+        channel_profile=channel_profile,
+    )
+    export_ok = export.get("ok") is True
+    return {
+        "ok": export_ok,
+        "protocol_version": "2.0",
+        "status": "ok" if export_ok else "export_failed",
+        "stage_stopped": None if export_ok else "export",
+        "work_dir": str(actual_work),
+        "analyze": analyze,
+        "plan": plan,
+        "review": _review_impl(str(actual_work)),
+        "export": export,
+        "next_step": (
+            None
+            if export_ok
+            else "Leia o erro em export e repita cut_export(work_dir=..., ...)."
+        ),
+    }
 
 
 def _load_plan(work: Path) -> CutPlan:
@@ -2624,7 +3192,7 @@ def _bridge_bus_artifacts(
             rms = np.load(rms_path, allow_pickle=False)
         except Exception:  # noqa: BLE001 - missing/corrupt rms is optional
             rms = None
-        if rms is not None and len(rms) > 0 and graph is not None:
+        if rms is not None and len(rms) > 0:
             envelope = reports.build_edited_audio_envelope(plan, rms)
             out_envelope = (
                 _state_dir / f"{artifact_stem}_audio_envelope.json"
@@ -3782,6 +4350,123 @@ def cut_plan(
         )
     except (planner.PlannerError, ValidationError, ValueError) as exc:
         return _plan_error_payload(exc)
+
+
+@mcp.tool
+@tool_guard
+def decup_review(
+    work_dir: str,
+    include_clean_words: bool = False,
+) -> dict[str, object]:
+    """Protocol v2: one-shot transcript review with global word IDs."""
+    return _review_impl(
+        work_dir,
+        include_clean_words=include_clean_words,
+    )
+
+
+@mcp.tool
+@tool_guard
+def decup_apply(
+    work_dir: str,
+    *,
+    aggressiveness: Aggressiveness = "tight",
+    word_gap_ms: int | None = None,
+    sentence_gap_ms: int | None = None,
+    min_cut_silence_ms: int | None = None,
+    edge_guard_ms: int | None = None,
+    crossfade_ms: int | None = None,
+    cut_mode: CutMode = "hard",
+    cut_offset_ms: int = 120,
+    drop_word_ids: list[int] | None = None,
+    keep_word_ids: list[int] | None = None,
+    drop_clip_ids: list[int] | None = None,
+    keep_clip_ids: list[int] | None = None,
+    confirm_drop_clip_ids: list[int] | None = None,
+    confirm_verify_clip_ids: list[int] | None = None,
+    trim_clips: list[dict[str, object]] | None = None,
+    discard_ranges: list[dict[str, object]] | None = None,
+    mode: Literal["merge", "replace"] = "merge",
+    auto_clean: bool = True,
+    verify: bool = True,
+    full_verify: bool = False,
+    dry_run: bool = False,
+) -> dict[str, object]:
+    """Protocol v2: declarative cleanup and plan application."""
+    return _apply_impl(
+        work_dir,
+        aggressiveness=aggressiveness,
+        word_gap_ms=word_gap_ms,
+        sentence_gap_ms=sentence_gap_ms,
+        min_cut_silence_ms=min_cut_silence_ms,
+        edge_guard_ms=edge_guard_ms,
+        crossfade_ms=crossfade_ms,
+        cut_mode=cut_mode,
+        cut_offset_ms=cut_offset_ms,
+        drop_word_ids=drop_word_ids,
+        keep_word_ids=keep_word_ids,
+        drop_clip_ids=drop_clip_ids,
+        keep_clip_ids=keep_clip_ids,
+        confirm_drop_clip_ids=confirm_drop_clip_ids,
+        confirm_verify_clip_ids=confirm_verify_clip_ids,
+        trim_clips=trim_clips,
+        discard_ranges=discard_ranges,
+        mode=mode,
+        auto_clean=auto_clean,
+        verify=verify,
+        full_verify=full_verify,
+        dry_run=dry_run,
+    )
+
+
+@mcp.tool
+@tool_guard
+def decup_run(
+    video_path: str,
+    work_dir: str = "",
+    output_dir: str = "",
+    *,
+    language: str = "pt",
+    model_size: str = "large-v3",
+    glossary: list[str] | None = None,
+    topic: str = "",
+    channel_profile: str = "",
+    aggressiveness: Aggressiveness = "tight",
+    word_gap_ms: int | None = None,
+    sentence_gap_ms: int | None = None,
+    min_cut_silence_ms: int | None = None,
+    edge_guard_ms: int | None = None,
+    cut_mode: CutMode = "hard",
+    targets: list[ExportTarget] | None = None,
+    auto_clean: bool = True,
+    verify: bool = True,
+    full_verify: bool = False,
+    force: bool = False,
+    ctx: Context | None = None,
+) -> dict[str, object]:
+    """Protocol v2: analyze, plan and optionally export in one shot."""
+    del ctx
+    return _run_impl(
+        video_path,
+        work_dir,
+        output_dir,
+        language=language,
+        model_size=model_size,
+        glossary=glossary,
+        topic=topic,
+        channel_profile=channel_profile,
+        aggressiveness=aggressiveness,
+        word_gap_ms=word_gap_ms,
+        sentence_gap_ms=sentence_gap_ms,
+        min_cut_silence_ms=min_cut_silence_ms,
+        edge_guard_ms=edge_guard_ms,
+        cut_mode=cut_mode,
+        targets=targets,
+        auto_clean=auto_clean,
+        verify=verify,
+        full_verify=full_verify,
+        force=force,
+    )
 
 
 @mcp.tool

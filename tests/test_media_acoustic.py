@@ -92,9 +92,9 @@ def test_expand_word_acoustic_bounds_preserves_weak_fricative_on_right_edge() ->
     )
     assert len(expanded) == 1
     assert expanded[0].phonetic_start_sample == 4800
-    assert expanded[0].phonetic_end_sample == 25 * acoustic.BIN_SAMPLES_48K
-    assert expanded[0].acoustic_start_sample == word.acoustic_start_sample
-    assert expanded[0].acoustic_end_sample == word.acoustic_end_sample
+    assert expanded[0].phonetic_end_sample == 9600
+    assert expanded[0].acoustic_start_sample == 4800
+    assert expanded[0].acoustic_end_sample == 25 * acoustic.BIN_SAMPLES_48K
     assert expanded[0] is not word
 
 
@@ -119,6 +119,7 @@ def test_expand_word_acoustic_bounds_blocks_left_breath_and_never_uses_hf_left()
         media_samples=48000,
     )
     assert expanded[0].phonetic_start_sample == 4800
+    assert expanded[0].acoustic_start_sample == 4800
 
     # Even with high VAD, left expansion must never follow hf_rms alone.
     hf_only_rms = np.full(60, -60.0, dtype=np.float64)
@@ -134,6 +135,7 @@ def test_expand_word_acoustic_bounds_blocks_left_breath_and_never_uses_hf_left()
         media_samples=48000,
     )
     assert expanded_hf_only[0].phonetic_start_sample == 4800
+    assert expanded_hf_only[0].acoustic_start_sample == 4800
 
     # Active broadband speech audio before the word may expand the left edge
     # when VAD confirms speech.
@@ -148,7 +150,8 @@ def test_expand_word_acoustic_bounds_blocks_left_breath_and_never_uses_hf_left()
         hf_noise_floor_db=-70.0,
         media_samples=48000,
     )
-    assert expanded_voiced[0].phonetic_start_sample == 8 * acoustic.BIN_SAMPLES_48K
+    assert expanded_voiced[0].phonetic_start_sample == 4800
+    assert expanded_voiced[0].acoustic_start_sample == 8 * acoustic.BIN_SAMPLES_48K
 
 
 def test_expand_word_acoustic_bounds_non_fricative_word_ignores_hf_tail() -> None:
@@ -170,6 +173,7 @@ def test_expand_word_acoustic_bounds_non_fricative_word_ignores_hf_tail() -> Non
         media_samples=48000,
     )
     assert expanded[0].phonetic_end_sample == 9600
+    assert expanded[0].acoustic_end_sample == 9600
 
 
 def test_expand_word_acoustic_bounds_zero_gap_preserves_acoustic_invariants() -> None:
@@ -187,6 +191,8 @@ def test_expand_word_acoustic_bounds_zero_gap_preserves_acoustic_invariants() ->
         media_samples=48000,
     )
     assert expanded[0].phonetic_end_sample == expanded[1].phonetic_start_sample == 9600
+    assert expanded[0].phonetic_end_sample == first.phonetic_end_sample
+    assert expanded[1].phonetic_start_sample == second.phonetic_start_sample
     for word in expanded:
         assert word.acoustic_start_sample < word.acoustic_end_sample
     assert expanded[0].acoustic_end_sample <= expanded[1].acoustic_start_sample
@@ -207,9 +213,11 @@ def test_expand_word_acoustic_bounds_respects_neighbor_and_limits() -> None:
     )
     assert expanded_touching[0].phonetic_end_sample == 4800
     assert expanded_touching[1].phonetic_start_sample == 4800
+    assert expanded_touching[0].acoustic_end_sample == 4800
+    assert expanded_touching[1].acoustic_start_sample == 4800
     assert (
-        expanded_touching[0].phonetic_end_sample
-        <= expanded_touching[1].phonetic_start_sample
+        expanded_touching[0].acoustic_end_sample
+        <= expanded_touching[1].acoustic_start_sample
     )
 
     separated = [_word(0, 4800, word_id=0), _word(9600, 14400, word_id=1)]
@@ -221,8 +229,10 @@ def test_expand_word_acoustic_bounds_respects_neighbor_and_limits() -> None:
         hf_noise_floor_db=-70.0,
         media_samples=48000,
     )
-    assert expanded_separated[0].phonetic_end_sample == 7200
-    assert expanded_separated[1].phonetic_start_sample == 7200
+    assert expanded_separated[0].phonetic_end_sample == 4800
+    assert expanded_separated[1].phonetic_start_sample == 9600
+    assert expanded_separated[0].acoustic_end_sample == 7200
+    assert expanded_separated[1].acoustic_start_sample == 7200
 
     single = _word(4800, 9600)
     expanded_single = acoustic.expand_word_acoustic_bounds(
@@ -233,8 +243,10 @@ def test_expand_word_acoustic_bounds_respects_neighbor_and_limits() -> None:
         hf_noise_floor_db=-70.0,
         media_samples=48000,
     )[0]
-    assert expanded_single.phonetic_start_sample == 4800 - 8 * acoustic.BIN_SAMPLES_48K
-    assert expanded_single.phonetic_end_sample == 9600 + 16 * acoustic.BIN_SAMPLES_48K
+    assert expanded_single.phonetic_start_sample == 4800
+    assert expanded_single.phonetic_end_sample == 9600
+    assert expanded_single.acoustic_start_sample == 4800 - 8 * acoustic.BIN_SAMPLES_48K
+    assert expanded_single.acoustic_end_sample == 9600 + 16 * acoustic.BIN_SAMPLES_48K
 
 
 def test_expand_word_acoustic_bounds_with_empty_envelopes_is_noop() -> None:
@@ -250,6 +262,27 @@ def test_expand_word_acoustic_bounds_with_empty_envelopes_is_noop() -> None:
     )
     assert expanded[0].phonetic_start_sample == 4800
     assert expanded[0].phonetic_end_sample == 9600
+    assert expanded[0].acoustic_start_sample == 4800
+    assert expanded[0].acoustic_end_sample == 9600
+
+
+def test_expand_word_acoustic_bounds_uses_phonetic_anchors_as_input() -> None:
+    word = _word(4800, 9600, text="casa").model_copy(
+        update={"acoustic_start_sample": 0, "acoustic_end_sample": 30000}
+    )
+    empty = np.empty(0, dtype=np.float64)
+    expanded = acoustic.expand_word_acoustic_bounds(
+        [word],
+        empty,
+        empty,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-70.0,
+        media_samples=48000,
+    )
+    assert expanded[0].phonetic_start_sample == 4800
+    assert expanded[0].phonetic_end_sample == 9600
+    assert expanded[0].acoustic_start_sample == 4800
+    assert expanded[0].acoustic_end_sample == 9600
 
 
 def test_snap_coarticulation_cut_picks_lowest_energy_bin() -> None:
@@ -487,6 +520,14 @@ def test_ensure_analysis_assets_cache_hit_miss_force_and_validation(
     monkeypatch.setattr(media, "probe_media", fake_probe)
     monkeypatch.setattr(media, "extract_analysis_wav", fake_extract)
     monkeypatch.setattr(media, "measure_loudness_details", forbidden_loudness)
+    load_calls: list[Path] = []
+    original_load = media.load_wav_16k_float32
+
+    def tracking_load(path: str | Path) -> np.ndarray:
+        load_calls.append(Path(path))
+        return original_load(path)
+
+    monkeypatch.setattr(media, "load_wav_16k_float32", tracking_load)
 
     assets = media.ensure_analysis_assets(source, work)
     assert assets.cached is False
@@ -506,6 +547,8 @@ def test_ensure_analysis_assets_cache_hit_miss_force_and_validation(
         assert path.is_file()
         assert path.stat().st_size > 0
     assert [path.name for path in work.iterdir() if path.name.startswith(".")] == []
+    assert assets.wav_path not in load_calls
+    assert len(load_calls) == 1
 
     written = media.load_wav_16k_float32(assets.wav_path)
     expected_rms, expected_hf = acoustic.compute_rms_and_hf_10ms(written)
@@ -555,3 +598,18 @@ def test_ensure_analysis_assets_missing_file_fails_before_temp_files(
     with pytest.raises(media.MediaError):
         media.ensure_analysis_assets(missing, work)
     assert not work.exists()
+
+
+def test_ffmpeg_timeout_prefers_new_env_and_falls_back_to_legacy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VF_DECUP_FFMPEG_TIMEOUT", raising=False)
+    monkeypatch.setenv("VF_CUT_FFMPEG_TIMEOUT", "123")
+    assert media._ffmpeg_timeout(0.0) == 123
+
+    monkeypatch.setenv("VF_DECUP_FFMPEG_TIMEOUT", "456")
+    assert media._ffmpeg_timeout(0.0) == 456
+
+    monkeypatch.delenv("VF_DECUP_FFMPEG_TIMEOUT")
+    monkeypatch.delenv("VF_CUT_FFMPEG_TIMEOUT")
+    assert media._ffmpeg_timeout(10.0) == 600

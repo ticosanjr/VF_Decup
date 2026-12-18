@@ -232,8 +232,9 @@ def test_compute_plan_signature_depends_on_version_and_segment_fields(
         update={"segments": [faded_segment, plan.segments[1]]}
     )
     assert verify.compute_plan_signature(faded) != signature
+    assert plan.version == "0.5"
     versioned = plan.model_copy(update={"version": "6.0"})
-    assert verify.compute_plan_signature(versioned) == signature
+    assert verify.compute_plan_signature(versioned) != signature
     other_version = plan.model_copy(update={"version": "7.0"})
     assert verify.compute_plan_signature(other_version) != signature
 
@@ -688,6 +689,117 @@ def test_nle_short_segments_and_subframe_slip_have_no_overlap(
     corrupt.write_text("<kdenlive><bad>", encoding="utf-8")
     with pytest.raises(nle.NleError):
         nle.validate_nle_file(corrupt)
+
+
+def test_nle_audio_timeline_has_zero_cumulative_drift_after_300_plus_cuts(
+    tmp_path: Path,
+) -> None:
+    fps_num, fps_den = 30000, 1001
+    media = _media(
+        tmp_path,
+        total_frames=2000,
+        fps_num=fps_num,
+        fps_den=fps_den,
+    )
+
+    def _f(frame: int) -> int:
+        return models.frame_to_sample(frame, fps_num, fps_den)
+
+    segments: list[models.CutSegment] = []
+    for index in range(320):
+        source_in_frame = index * 5
+        source_out_frame = source_in_frame + 2
+        timeline_in_frame = index * 2
+        timeline_out_frame = timeline_in_frame + 2
+        timeline_in_sample = _f(timeline_in_frame)
+        timeline_out_sample = _f(timeline_out_frame)
+        video_shift = _f(timeline_in_frame) - _f(source_in_frame)
+        audio_source_in = timeline_in_sample - video_shift
+        audio_source_out = audio_source_in + (
+            timeline_out_sample - timeline_in_sample
+        )
+        segments.append(
+            models.CutSegment(
+                clip_id=f"s{index + 1}",
+                source_in_frame=source_in_frame,
+                source_out_frame=source_out_frame,
+                timeline_in_frame=timeline_in_frame,
+                timeline_out_frame=timeline_out_frame,
+                audio_source_in_sample=audio_source_in,
+                audio_source_out_sample=audio_source_out,
+                audio_timeline_in_sample=timeline_in_sample,
+                audio_timeline_out_sample=timeline_out_sample,
+                fade_in_samples=0,
+                fade_out_samples=0,
+                first_word_start_sample=audio_source_in,
+                last_word_end_sample=audio_source_out,
+            )
+        )
+    total_samples = models.frame_to_sample(
+        segments[-1].timeline_out_frame,
+        fps_num,
+        fps_den,
+    )
+    plan = models.CutPlan(
+        source_path=media.path,
+        media=media,
+        aggressiveness="tight",
+        spacing=models.resolve_spacing("tight"),
+        cut_mode="hard",
+        segments=segments,
+        removed_segments=[],
+        total_timeline_samples=total_samples,
+        edited_duration_sec=total_samples / models.SAMPLE_RATE,
+    )
+    spec = nle.build_kdenlive_spec(plan)
+    audio_track = next(track for track in spec.tracks if track.kind == "audio")
+    video_track = next(track for track in spec.tracks if track.kind == "video")
+    total_a1 = sum(clip.duration_frames for clip in audio_track.clips)
+    total_v1 = sum(clip.duration_frames for clip in video_track.clips)
+    assert abs(total_a1 - total_v1) == 0
+    assert total_a1 == nle._samples_to_frames(
+        plan.total_timeline_samples,
+        plan,
+    )
+    previous_end = -1
+    for clip in audio_track.clips:
+        if previous_end >= 0:
+            assert clip.timeline_in_frame == previous_end
+        previous_end = clip.timeline_in_frame + clip.duration_frames
+    assert previous_end == total_v1
+
+
+def test_run_read_only_verify_unloads_models_when_transcription_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 300), (600, 900)],
+        risky_cuts=[_risky_cut(10.0)],
+    )
+    graph = _empty_graph(plan)
+    audio = np.zeros(verify.VERIFY_SAMPLE_RATE * 30, dtype=np.float32)
+    unloaded: list[str] = []
+    monkeypatch.setattr(
+        verify.asr,
+        "unload_asr_models",
+        lambda: unloaded.append("unloaded"),
+    )
+
+    def fail_transcribe(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("verify transcription failed")
+
+    monkeypatch.setattr(verify, "_transcribe_windows", fail_transcribe)
+    with pytest.raises(RuntimeError, match="verify transcription failed"):
+        verify.run_read_only_verify(
+            plan,
+            graph,
+            audio,
+            tmp_path,
+            model_factory=lambda *_args, **_kwargs: object(),
+        )
+    assert unloaded == ["unloaded"]
 
 
 def test_planner_connects_verify_audio_with_plan_signature_cache(

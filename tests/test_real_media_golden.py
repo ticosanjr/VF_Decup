@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 import re
 import shutil
@@ -24,7 +25,7 @@ from vf_core.envelope import BaseTimeline
 from vf_core.kdenlive import validate_kdenlive_file
 from vf_core.melt import find_melt
 
-from vf_decup import mcp_server, models
+from vf_decup import __version__, mcp_server, models
 from vf_decup.media import probe_media
 
 VRAM_LIMIT_BYTES = int(10.5 * 1024**3)
@@ -300,14 +301,17 @@ def test_real_media_golden_smoke(
     media_path, source_kind = _resolve_golden_media(tmp_path, request)
     work = tmp_path / "golden_work"
     output = tmp_path / "golden_output"
+    assert __version__ == "0.5.0"
     print(
-        f"\n[real_media] fonte={source_kind} midia={media_path}"
+        f"\n[real_media] version={__version__} fonte={source_kind} "
+        f"midia={media_path}"
     )
 
     health_started = time.perf_counter()
     health = _invoke(mcp_server.cut_health, work_dir=str(work))
     health_elapsed = time.perf_counter() - health_started
     assert health.get("ok") is True, health
+    assert health.get("package_version") == "0.5.0", health
     assert health.get("vad_ok") is True, health
     aligner_info = health.get("aligner")
     assert isinstance(aligner_info, dict), health
@@ -325,15 +329,28 @@ def test_real_media_golden_smoke(
         "en" if source_kind == "flite" else "pt"
     )
     model_size = os.environ.get("VF_DECUP_GOLDEN_MODEL") or "large-v3"
-    analyze_started = time.perf_counter()
-    analyzed = _invoke(
-        mcp_server.cut_analyze,
+    run_started = time.perf_counter()
+    run_payload = _invoke(
+        mcp_server.decup_run,
         video_path=str(media_path),
         work_dir=str(work),
+        output_dir=str(output),
         language=language,
         model_size=model_size,
+        word_gap_ms=40,
+        sentence_gap_ms=110,
+        min_cut_silence_ms=180,
+        targets=["kdenlive"],
+        verify=True,
+        full_verify=False,
     )
-    analyze_elapsed = time.perf_counter() - analyze_started
+    run_elapsed = time.perf_counter() - run_started
+    assert run_payload.get("ok") is True, run_payload
+    assert run_payload.get("protocol_version") == "2.0", run_payload
+    assert run_payload.get("status") == "ok", run_payload
+    assert run_payload.get("stage_stopped") is None, run_payload
+    analyzed = run_payload.get("analyze")
+    assert isinstance(analyzed, dict), run_payload
     assert analyzed.get("ok") is True, analyzed
     device_used = str(analyzed.get("device_used") or "").strip()
     assert device_used, analyzed
@@ -345,8 +362,48 @@ def test_real_media_golden_smoke(
             f"Pico de VRAM {peak_vram_gib:.2f} GiB >= limite 10.5 GiB"
         )
     print(
-        f"[real_media] analyze={analyze_elapsed:.3f}s device={device_used} "
+        f"[real_media] run={run_elapsed:.3f}s device={device_used} "
         f"peak_vram={peak_vram_gib if peak_vram_gib is not None else 'n/a'}"
+    )
+
+    graph = models.WordGraph.model_validate_json(
+        (work / "word_graph.json").read_text(encoding="utf-8-sig")
+    )
+    assert graph.version == "0.5"
+    analysis_cache = json.loads(
+        (work / "analysis_cache.json").read_text(encoding="utf-8-sig")
+    )
+    assert analysis_cache.get("version") == "0.5.0", analysis_cache
+    aligned_payload = json.loads(
+        (work / "aligned_words.json").read_text(encoding="utf-8-sig")
+    )
+    assert aligned_payload.get("version") == mcp_server.aligner.ALIGNER_CACHE_VERSION
+    entries = aligned_payload.get("entries")
+    assert isinstance(entries, dict), aligned_payload
+    speech_clip_ids = {
+        clip.clip_id for clip in graph.clips if clip.kind == "speech"
+    }
+    speech_ids_with_words = {
+        word.clip_id for word in graph.words if word.clip_id in speech_clip_ids
+    }
+    assert speech_ids_with_words, (graph.clips, graph.words)
+    assert set(entries) == {
+        str(clip_id) for clip_id in speech_ids_with_words
+    }, entries
+    for clip_id_text, items in entries.items():
+        clip_id = int(clip_id_text)
+        clip_words = [word for word in graph.words if word.clip_id == clip_id]
+        assert isinstance(items, list) and items, entries
+        assert [item["index"] for item in items] == [
+            word.word_id for word in clip_words
+        ]
+        for item, word in zip(items, clip_words, strict=True):
+            assert item["text"] == word.text
+            assert item["start_sample"] == word.acoustic_start_sample
+            assert item["end_sample"] == word.acoustic_end_sample
+    print(
+        f"[real_media] aligned_words={len(entries)} clip(s) "
+        f"words={len(graph.words)}"
     )
 
     compact = _invoke(
@@ -357,18 +414,49 @@ def test_real_media_golden_smoke(
     assert compact.get("ok") is True, compact
     assert compact.get("read_progress", {}).get("complete") is True, compact
     assert compact.get("clips"), compact
+    for item in compact["clips"]:
+        assert "w0" in item and "w1" in item, item
 
-    plan_started = time.perf_counter()
-    planned = _invoke(
-        mcp_server.cut_plan,
+    reviewed = _invoke(
+        mcp_server.decup_review,
         work_dir=str(work),
-        word_gap_ms=40,
-        sentence_gap_ms=110,
-        min_cut_silence_ms=180,
-        verify_audio=True,
+        include_clean_words=True,
     )
-    plan_elapsed = time.perf_counter() - plan_started
+    assert reviewed.get("ok") is True, reviewed
+    assert reviewed.get("protocol_version") == "2.0", reviewed
+    assert reviewed.get("total_clips") == len(graph.clips), reviewed
+    assert reviewed.get("total_words") == len(graph.words), reviewed
+    assert reviewed.get("read_progress", {}).get("complete") is True, reviewed
+    review_clips = reviewed.get("clips")
+    assert isinstance(review_clips, list) and review_clips, reviewed
+    for clip in review_clips:
+        assert {
+            "id",
+            "kind",
+            "t0",
+            "t1",
+            "w0",
+            "w1",
+            "text",
+            "flags",
+            "rg",
+        } <= set(clip), clip
+        if clip["kind"] == "speech":
+            words = clip.get("words")
+            assert isinstance(words, list) and words, clip
+            assert all(
+                isinstance(word.get("word_id"), int) and word.get("word")
+                for word in words
+            ), clip
+    print(
+        f"[real_media] review clips={reviewed.get('total_clips')} "
+        f"candidates={len(reviewed.get('editorial_candidates') or [])}"
+    )
+
+    planned = run_payload.get("plan")
+    assert isinstance(planned, dict), run_payload
     assert planned.get("ok") is True, planned
+    assert planned.get("protocol_version") == "2.0", planned
     assert planned.get("verify_passed") is True, planned
     verify_summary = planned.get("verify_summary")
     assert isinstance(verify_summary, dict), planned
@@ -377,20 +465,16 @@ def test_real_media_golden_smoke(
     plan = models.CutPlan.model_validate_json(
         (work / "cut_plan.json").read_text(encoding="utf-8-sig")
     )
+    assert plan.version == "0.5"
+    assert plan.spacing.word_gap_ms == 40
+    assert plan.spacing.sentence_gap_ms == 110
     print(
-        f"[real_media] plan={plan_elapsed:.3f}s "
-        f"edited={plan.edited_duration_sec:.3f}s "
+        f"[real_media] plan edited={plan.edited_duration_sec:.3f}s "
         f"segments={len(plan.segments)} dead_silences={dead_count}"
     )
 
-    export_started = time.perf_counter()
-    exported = _invoke(
-        mcp_server.cut_export,
-        work_dir=str(work),
-        output_dir=str(output),
-        targets=["kdenlive"],
-    )
-    export_elapsed = time.perf_counter() - export_started
+    exported = run_payload.get("export")
+    assert isinstance(exported, dict), run_payload
     assert exported.get("ok") is True, exported
     kdenlive_path = Path(str(exported.get("kdenlive_final_path") or ""))
     assert kdenlive_path.is_file(), exported
@@ -400,8 +484,8 @@ def test_real_media_golden_smoke(
     validated_artifacts = _validate_state_artifacts(state_dir)
     assert validated_artifacts == 5
     print(
-        f"[real_media] export={export_elapsed:.3f}s "
-        f"kdenlive={kdenlive_path.name} vf_core_artifacts={validated_artifacts}"
+        f"[real_media] export kdenlive={kdenlive_path.name} "
+        f"vf_core_artifacts={validated_artifacts}"
     )
 
     if find_melt() is not None:

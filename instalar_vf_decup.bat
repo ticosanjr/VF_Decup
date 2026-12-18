@@ -3,7 +3,7 @@ setlocal
 chcp 65001 >nul
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
-echo vf_decup v6.0.0 - instalador (vf_decup.bat install)
+echo vf_decup v0.5.0 - instalador (vf_decup.bat install)
 call "%ROOT%\vf_decup.bat" install %*
 if errorlevel 1 exit /b %errorlevel%
 echo [install] Verificando torchaudio CUDA e torchaudio.pipelines.MMS_FA...

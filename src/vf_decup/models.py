@@ -33,7 +33,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 SAMPLE_RATE = 48000
 ANALYSIS_SAMPLE_RATE = 16000
 MIN_SEGMENT_MS = 120
-PLAN_VERSION = "6.0"
+PLAN_VERSION = "0.5"
+SUPPORTED_PLAN_VERSIONS = frozenset({"0.5", "6.0"})
 
 Aggressiveness = Literal["relaxed", "balanced", "tight"]
 CutMode = Literal["hard", "j_cut", "l_cut"]
@@ -721,7 +722,7 @@ class CutPlan(BaseModel):
 
     @model_validator(mode="after")
     def _check_plan(self) -> CutPlan:
-        if self.version != PLAN_VERSION:
+        if self.version not in SUPPORTED_PLAN_VERSIONS:
             raise ValueError(
                 f"unsupported cut plan version {self.version!r}; "
                 f"run cut_plan again with vf_decup v{PLAN_VERSION}"

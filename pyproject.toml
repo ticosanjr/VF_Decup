@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vf_decup"
-version = "6.0.0"
+version = "0.5.0"
 description = "Standalone AI rough-cut engine with MCP tools"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -37,6 +37,10 @@ align = [
 [project.scripts]
 vf_decup = "vf_decup.cli:main"
 vf_decup-mcp = "vf_decup.mcp_server:main"
+vf-decup = "vf_decup.cli:main"
+vf-decup-mcp = "vf_decup.mcp_server:main"
+vf-cut = "vf_decup.cli:main"
+vf-cut-mcp = "vf_decup.mcp_server:main"
 
 [dependency-groups]
 dev = [

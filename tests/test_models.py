@@ -80,7 +80,7 @@ def _plan(
     edited_duration_sec: float | None = None,
     spacing: models.SpacingConfig | None = None,
     cut_mode: models.CutMode = "hard",
-    version: str = "6.0",
+    version: str = models.PLAN_VERSION,
 ) -> models.CutPlan:
     active_media = media if media is not None else _media()
     duration = (
@@ -124,7 +124,8 @@ def test_constants_match_v6_contract() -> None:
     assert models.SAMPLE_RATE == 48000
     assert models.ANALYSIS_SAMPLE_RATE == 16000
     assert models.MIN_SEGMENT_MS == 120
-    assert models.PLAN_VERSION == "6.0"
+    assert models.PLAN_VERSION == "0.5"
+    assert models.SUPPORTED_PLAN_VERSIONS == frozenset({"0.5", "6.0"})
 
 
 @pytest.mark.parametrize(
@@ -351,7 +352,7 @@ def test_word_graph_contract(make_word_graph: Callable[..., models.WordGraph]) -
         noise_floor_db=-55.0,
         hf_noise_floor_db=-65.0,
     )
-    assert graph.version == "6.0"
+    assert graph.version == "0.5"
     assert graph.sample_rate == models.SAMPLE_RATE
     assert graph.words[0].norm_text == "teste"
     assert graph.clips[0].clip_id == 1
@@ -424,7 +425,7 @@ def test_clip_trim_excision_and_discard_range_validators() -> None:
 
 def test_cut_plan_valid_chain_and_empty_plan() -> None:
     plan = _two_segment_plan()
-    assert plan.version == "6.0"
+    assert plan.version == "0.5"
     assert plan.spacing == models.resolve_spacing("tight")
     assert len(plan.segments) == 2
 
@@ -432,6 +433,8 @@ def test_cut_plan_valid_chain_and_empty_plan() -> None:
     assert empty.segments == []
     with pytest.raises(ValidationError, match="empty plan"):
         _plan([], total_timeline_samples=100)
+    legacy = _plan([], version="6.0")
+    assert legacy.version == "6.0"
     with pytest.raises(ValidationError, match="unsupported cut plan version"):
         _plan([], version="5.5")
 
@@ -586,7 +589,7 @@ def test_shared_fixtures_build_valid_objects(
 ) -> None:
     assert synthetic_media.has_audio is True
     graph = make_word_graph()
-    assert graph.version == "6.0"
+    assert graph.version == "0.5"
     assert graph.duration_samples == models.SAMPLE_RATE
     wav_path = make_wav_16k(seconds=0.1)
     assert wav_path.is_file()

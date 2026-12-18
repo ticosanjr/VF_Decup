@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +9,13 @@ import numpy as np
 import pytest
 
 from vf_decup import aligner, asr, models, phonetics
+
+
+@pytest.fixture(autouse=True)
+def _clear_asr_model_cache() -> Iterator[None]:
+    asr.unload_asr_models()
+    yield
+    asr.unload_asr_models()
 
 
 def _raw_word(
@@ -56,6 +64,38 @@ class _FakePipeline:
         **kwargs: object,
     ) -> tuple[list[SimpleNamespace], SimpleNamespace]:
         self.calls.append((int(np.asarray(audio).size), dict(kwargs)))
+        info = SimpleNamespace(language="pt", language_probability=0.9)
+        return [], info
+
+
+class _ClipTimestampPipeline:
+    instances: list[_ClipTimestampPipeline] = []
+
+    def __init__(self, model: object) -> None:
+        self.model = model
+        self.calls: list[tuple[int, dict[str, object]]] = []
+        _ClipTimestampPipeline.instances.append(self)
+
+    def transcribe(
+        self,
+        audio: np.ndarray,
+        *,
+        clip_timestamps: list[dict[str, object]] | None = None,
+        batch_size: int = 8,
+        vad_filter: bool = True,
+        **kwargs: object,
+    ) -> tuple[list[SimpleNamespace], SimpleNamespace]:
+        self.calls.append(
+            (
+                int(np.asarray(audio).size),
+                {
+                    **kwargs,
+                    "clip_timestamps": clip_timestamps,
+                    "batch_size": batch_size,
+                    "vad_filter": vad_filter,
+                },
+            )
+        )
         info = SimpleNamespace(language="pt", language_probability=0.9)
         return [], info
 
@@ -182,6 +222,76 @@ def test_deduplicate_overlap_words_keeps_higher_context_occurrence() -> None:
         ]
     )
     assert deduped == [unique_left, duplicate_left, unique_right]
+
+
+def test_deduplicate_overlap_words_keeps_occurrence_farther_from_chunk_edge() -> None:
+    sample_rate_16k = asr.ASR_SAMPLE_RATE
+    sample_rate_48k = models.SAMPLE_RATE
+    left_chunk = asr.MacroChunk(
+        start_sample_16k=0,
+        end_sample_16k=30 * sample_rate_16k,
+        overlap_right_samples=8000,
+    )
+    right_chunk = asr.MacroChunk(
+        start_sample_16k=int(29.5 * sample_rate_16k),
+        end_sample_16k=45 * sample_rate_16k,
+        overlap_left_samples=8000,
+    )
+    midpoint = int(29.90 * sample_rate_48k)
+    duplicate_left = _raw_word("fronteira", midpoint - 2400, midpoint + 2400)
+    duplicate_right = _raw_word("fronteira", midpoint - 2400, midpoint + 2400)
+    deduped = asr.deduplicate_overlap_words(
+        [
+            (left_chunk, [duplicate_left]),
+            (right_chunk, [duplicate_right]),
+        ]
+    )
+    assert deduped == [duplicate_right]
+
+
+def test_build_macro_chunks_respects_vad_and_non_speech_thresholds() -> None:
+    bins = 600
+    audio = np.zeros(bins * asr.BIN_SAMPLES_16K, dtype=np.float32)
+    vad = np.full(bins, 0.4, dtype=np.float64)
+    rms = np.full(bins, -60.0, dtype=np.float64)
+    vad[200:260] = 0.05
+    rms[200:260] = -15.0
+
+    default_chunks, default_spans = asr.build_macro_chunks(
+        audio,
+        vad,
+        rms,
+        noise_floor_db=-60.0,
+    )
+    assert default_chunks == []
+    assert default_spans == []
+
+    chunks, spans = asr.build_macro_chunks(
+        audio,
+        vad,
+        rms,
+        noise_floor_db=-60.0,
+        vad_threshold=0.3,
+        non_speech_min_sec=0.5,
+        non_speech_min_db=-20.0,
+    )
+    assert chunks
+    assert len(spans) == 1
+    assert spans[0][:2] == (
+        200 * asr.BIN_SAMPLES_48K,
+        260 * asr.BIN_SAMPLES_48K,
+    )
+
+    _quiet_chunks, quiet_spans = asr.build_macro_chunks(
+        audio,
+        vad,
+        rms,
+        noise_floor_db=-60.0,
+        vad_threshold=0.3,
+        non_speech_min_sec=0.5,
+        non_speech_min_db=-10.0,
+    )
+    assert quiet_spans == []
 
 
 def test_build_macro_chunks_breaks_at_long_silence_and_flags_loud_noise() -> None:
@@ -348,7 +458,7 @@ def test_transcribe_audio_batched_filters_hallucinations_and_passes_kwargs(
     _size, kwargs = fake_model.calls[0]
     assert kwargs["word_timestamps"] is True
     assert kwargs["condition_on_previous_text"] is False
-    assert "vad_filter" not in kwargs
+    assert kwargs["vad_filter"] is False
     assert "beam_size" not in kwargs
     assert "OpenCode" in str(kwargs["hotwords"])
     assert kwargs["initial_prompt"] == "prompt inicial"
@@ -383,7 +493,128 @@ def test_transcribe_audio_batched_uses_batched_pipeline_without_factory(
     assert kwargs["batch_size"] == asr.DEFAULT_CPU_BATCH_SIZE
     assert kwargs["word_timestamps"] is True
     assert kwargs["condition_on_previous_text"] is False
-    assert "vad_filter" not in kwargs
+    assert kwargs["vad_filter"] is False
+
+
+def test_transcribe_audio_batched_uses_single_clip_timestamps_call_for_non_overlapping_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(asr, "detect_cuda_available", lambda: False)
+    _ClipTimestampPipeline.instances.clear()
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, *, device: str, compute_type: str) -> None:
+            del model_size, device, compute_type
+
+    monkeypatch.setattr(asr, "WhisperModel", _FakeWhisperModel)
+    monkeypatch.setattr(asr, "BatchedInferencePipeline", _ClipTimestampPipeline)
+    sample_rate = asr.ASR_SAMPLE_RATE
+    audio = np.zeros(sample_rate * 30, dtype=np.float32)
+    bins = 3000
+    vad = np.zeros(bins, dtype=np.float64)
+    vad[:1000] = 1.0
+    vad[1200:2500] = 1.0
+    rms = np.where(vad >= 0.5, -20.0, -60.0).astype(np.float64)
+    result = asr.transcribe_audio_batched(
+        audio,
+        rms,
+        glossary=["OpenCode"],
+        initial_prompt="prompt",
+        vad_probs_fn=lambda _audio: vad,
+    )
+    assert result.chunk_count == 2
+    assert len(_ClipTimestampPipeline.instances) == 1
+    pipeline = _ClipTimestampPipeline.instances[0]
+    assert len(pipeline.calls) == 1
+    audio_size, kwargs = pipeline.calls[0]
+    assert audio_size == audio.size
+    assert kwargs["batch_size"] == asr.DEFAULT_CPU_BATCH_SIZE
+    assert kwargs["word_timestamps"] is True
+    assert kwargs["condition_on_previous_text"] is False
+    assert kwargs["vad_filter"] is False
+    assert kwargs["initial_prompt"] == "prompt"
+    assert "OpenCode" in str(kwargs["hotwords"])
+    assert kwargs["clip_timestamps"] == [
+        {
+            "start": 0.0,
+            "end": 1020 * asr.BIN_SAMPLES_16K / sample_rate,
+        },
+        {
+            "start": 1180 * asr.BIN_SAMPLES_16K / sample_rate,
+            "end": 2520 * asr.BIN_SAMPLES_16K / sample_rate,
+        },
+    ]
+
+
+def test_transcribe_audio_batched_iterates_per_chunk_when_chunks_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(asr, "detect_cuda_available", lambda: False)
+    _ClipTimestampPipeline.instances.clear()
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, *, device: str, compute_type: str) -> None:
+            del model_size, device, compute_type
+
+    monkeypatch.setattr(asr, "WhisperModel", _FakeWhisperModel)
+    monkeypatch.setattr(asr, "BatchedInferencePipeline", _ClipTimestampPipeline)
+    sample_rate = asr.ASR_SAMPLE_RATE
+    audio = np.zeros(sample_rate * 45, dtype=np.float32)
+    bins = 45 * 100
+    vad = np.ones(bins, dtype=np.float64)
+    rms = np.full(bins, -20.0, dtype=np.float64)
+    result = asr.transcribe_audio_batched(
+        audio,
+        rms,
+        vad_probs_fn=lambda _audio: vad,
+    )
+    assert result.chunk_count == 2
+    pipeline = _ClipTimestampPipeline.instances[0]
+    assert len(pipeline.calls) == 2
+    for audio_size, kwargs in pipeline.calls:
+        assert audio_size < audio.size
+        assert kwargs["batch_size"] == asr.DEFAULT_CPU_BATCH_SIZE
+        assert kwargs["vad_filter"] is False
+        assert kwargs["clip_timestamps"] is None
+
+
+def test_transcribe_real_model_uses_shared_cache_until_unloaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(asr, "detect_cuda_available", lambda: False)
+    monkeypatch.setattr(asr, "BatchedInferencePipeline", None)
+    created: list[tuple[str, str, str]] = []
+
+    class _CachedWhisperModel:
+        def __init__(self, model_size: str, *, device: str, compute_type: str) -> None:
+            created.append((model_size, device, compute_type))
+
+        def transcribe(
+            self,
+            audio: np.ndarray,
+            **kwargs: object,
+        ) -> tuple[list[SimpleNamespace], SimpleNamespace]:
+            del audio, kwargs
+            return [], SimpleNamespace(language="pt", language_probability=1.0)
+
+    monkeypatch.setattr(asr, "WhisperModel", _CachedWhisperModel)
+    audio = np.zeros(asr.ASR_SAMPLE_RATE * 2, dtype=np.float32)
+    rms = np.full(200, -20.0, dtype=np.float64)
+    for _ in range(2):
+        result = asr.transcribe_audio_batched(
+            audio,
+            rms,
+            vad_probs_fn=lambda _audio: np.ones(200),
+        )
+        assert result.words == []
+    assert len(created) == 1
+    asr.unload_asr_models()
+    asr.transcribe_audio_batched(
+        audio,
+        rms,
+        vad_probs_fn=lambda _audio: np.ones(200),
+    )
+    assert len(created) == 2
 
 
 def test_transcribe_audio_batched_filters_kwargs_to_installed_signature(
@@ -614,6 +845,32 @@ def test_phonetics_normalize_word_for_mms_technical_terms() -> None:
     assert normalize("Ação, 21!") == "acao vinte e um"
 
 
+def test_phonetics_normalize_word_for_mms_locale_rules() -> None:
+    normalize = phonetics.normalize_word_for_mms
+    assert normalize("1.500", "pt") == "mil e quinhentos"
+    assert normalize("1.500", "it") == "millecinquecento"
+    assert normalize("4,5", "pt") == "quatro virgula cinco"
+    assert normalize("4,5", "it") == "quattro virgula cinque"
+    assert normalize("4,5", "en") == "four point five"
+    assert (
+        normalize("R$ 1.500,50", "pt")
+        == "mil e quinhentos virgula cinco zero reais"
+    )
+    assert normalize("R$ 500,50", "pt") == "quinhentos virgula cinco zero reais"
+    assert normalize("80%", "en") == "eighty percent"
+    assert normalize("80,5%", "pt") == "oitenta virgula cinco por cento"
+    assert normalize("80,5%", "en") == "eighty point five percent"
+    assert normalize("80%", "it") == "ottanta per cento"
+    assert normalize("€ 60", "en") == "sixty euros"
+    assert normalize("€ 60", "it") == "sessanta euro"
+    assert normalize("$ 20", "en") == "twenty dollars"
+    assert normalize("$ 20", "it") == "venti dollari"
+    assert normalize("API", "en") == "api"
+    assert normalize("API", "it") == "api"
+    assert normalize("MCP", "en") == "mcp"
+    assert normalize("API", "pt") == "a pe i"
+
+
 class _RecordingModel:
     def __init__(self, logits: np.ndarray) -> None:
         self.logits = logits
@@ -623,6 +880,19 @@ class _RecordingModel:
     def __call__(self, waveform: np.ndarray) -> np.ndarray:
         self.calls.append(np.asarray(waveform))
         return self.logits
+
+
+class _TorchLikeRecordingModel(_RecordingModel):
+    def __init__(self, logits: np.ndarray) -> None:
+        super().__init__(logits)
+        self.to_calls: list[str] = []
+
+    def to(self, target: str) -> _TorchLikeRecordingModel:
+        self.to_calls.append(str(target))
+        return self
+
+    def parameters(self) -> tuple[object, ...]:
+        return ()
 
 
 class _FakeBundle:
@@ -654,8 +924,172 @@ def _strong_logits(
     return logits
 
 
+def test_resolve_tokenizer_uses_dash_as_blank_never_wildcard() -> None:
+    bundle = aligner._Bundle(
+        model=object(),
+        tokenizer={"-": 0, "a": 1, "b": 2, "c": 3, "*": 28},
+    )
+    vocab, tokenize_fn, blank_hint = aligner._resolve_tokenizer(bundle)
+    assert tokenize_fn is None
+    assert vocab is not None
+    assert blank_hint == 0
+    assert aligner._choose_blank_id(blank_hint, vocab, 29) == 0
+    assert aligner._choose_blank_id(None, vocab, 29) == 0
+
+    star_bundle = aligner._Bundle(
+        model=object(),
+        tokenizer={"*": 0, "a": 1, "b": 2, "c": 3},
+    )
+    star_vocab, _star_fn, star_blank = aligner._resolve_tokenizer(star_bundle)
+    assert star_vocab is not None
+    assert star_blank is None
+    assert aligner._choose_blank_id(star_blank, star_vocab, 4) == 0
+
+
+def test_forced_align_tokens_uses_torchaudio_functional(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    torchaudio_functional = pytest.importorskip("torchaudio.functional")
+    real_forced_align = torchaudio_functional.forced_align
+    calls: list[dict[str, object]] = []
+
+    def spy(
+        log_probs: object,
+        targets: object,
+        **kwargs: object,
+    ) -> object:
+        calls.append(
+            {
+                "log_shape": tuple(log_probs.shape),  # type: ignore[attr-defined]
+                "log_dtype": log_probs.dtype,  # type: ignore[attr-defined]
+                "target_shape": tuple(targets.shape),  # type: ignore[attr-defined]
+                "target_dtype": targets.dtype,  # type: ignore[attr-defined]
+                "blank": kwargs.get("blank"),
+            }
+        )
+        return real_forced_align(log_probs, targets, **kwargs)
+
+    monkeypatch.setattr(torchaudio_functional, "forced_align", spy)
+    log_probs = aligner._log_softmax(_strong_logits(token_frames=(8, 9, 10)))
+    result = aligner._forced_align_tokens(log_probs, [1, 2, 3], 0)
+    assert result is not None
+    spans, scores = result
+    assert spans == [(8, 9), (9, 10), (10, 11)]
+    assert len(scores) == 3
+    assert len(calls) == 1
+    assert calls[0] == {
+        "log_shape": (1, 20, 4),
+        "log_dtype": torch.float32,
+        "target_shape": (1, 3),
+        "target_dtype": torch.int32,
+        "blank": 0,
+    }
+
+
+@pytest.mark.parametrize("error_type", [TypeError, RuntimeError])
+def test_forced_align_tokens_falls_back_to_numpy_on_torchaudio_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception],
+) -> None:
+    torchaudio_functional = pytest.importorskip("torchaudio.functional")
+
+    def fail(*_args: object, **_kwargs: object) -> object:
+        raise error_type("mock failure")
+
+    monkeypatch.setattr(torchaudio_functional, "forced_align", fail)
+    log_probs = aligner._log_softmax(_strong_logits(token_frames=(8, 9, 10)))
+    result = aligner._forced_align_tokens(log_probs, [1, 2, 3], 0)
+    assert result is not None
+    spans, scores = result
+    assert spans == [(8, 9), (9, 10), (10, 11)]
+    assert len(scores) == 3
+
+
+def test_write_compat_aligned_words_groups_clip_ids_and_uses_acoustic_bounds(
+    tmp_path: Path,
+) -> None:
+    words = [
+        models.WordNode(
+            word_id=0,
+            clip_id=2,
+            index_in_clip=0,
+            text="ola",
+            norm_text="ola",
+            phonetic_start_sample=100,
+            phonetic_end_sample=200,
+            acoustic_start_sample=80,
+            acoustic_end_sample=240,
+        ),
+        models.WordNode(
+            word_id=3,
+            clip_id=5,
+            index_in_clip=1,
+            text="mundo",
+            norm_text="mundo",
+            phonetic_start_sample=300,
+            phonetic_end_sample=400,
+            acoustic_start_sample=280,
+            acoustic_end_sample=460,
+        ),
+    ]
+    target = tmp_path / "aligned_words.json"
+    returned = aligner.write_compat_aligned_words(target, words)
+    assert returned == target
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert payload == {
+        "version": aligner.ALIGNER_CACHE_VERSION,
+        "entries": {
+            "2": [
+                {
+                    "index": 0,
+                    "text": "ola",
+                    "start_sample": 80,
+                    "end_sample": 240,
+                }
+            ],
+            "5": [
+                {
+                    "index": 3,
+                    "text": "mundo",
+                    "start_sample": 280,
+                    "end_sample": 460,
+                }
+            ],
+        },
+    }
+
+
+def test_align_words_global_does_not_move_model_per_window() -> None:
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
+    model = _TorchLikeRecordingModel(
+        _strong_logits(token_frames=(2, 3, 4), frames=10)
+    )
+    bundle = _FakeBundle(model, vocab)
+    audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 80, dtype=np.float32)
+    words = [
+        _raw_word(
+            "abc",
+            seconds * models.SAMPLE_RATE,
+            (seconds + 1) * models.SAMPLE_RATE,
+        )
+        for seconds in range(0, 71, 10)
+    ]
+    nodes, error = aligner.align_words_global(
+        words,
+        audio,
+        language="pt",
+        device="cpu",
+        bundle_loader=lambda _device: bundle,
+    )
+    assert error is None
+    assert len(nodes) == len(words)
+    assert len(model.calls) >= 2
+    assert model.to_calls == []
+
+
 def test_align_words_global_aligns_with_mms_and_is_monotonic() -> None:
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
     model = _RecordingModel(_strong_logits(token_frames=(8, 9, 10)))
     bundle = _FakeBundle(model, vocab)
     audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 2, dtype=np.float32)
@@ -682,7 +1116,7 @@ def test_align_words_global_aligns_with_mms_and_is_monotonic() -> None:
 
 
 def test_align_words_global_falls_back_on_low_confidence() -> None:
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
     model = _RecordingModel(np.zeros((20, 8), dtype=np.float64))
     bundle = _FakeBundle(model, vocab)
     audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 2, dtype=np.float32)
@@ -703,7 +1137,7 @@ def test_align_words_global_falls_back_on_low_confidence() -> None:
 
 
 def test_align_words_global_tokenless_words_and_monotonic_overlap() -> None:
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
     model = _RecordingModel(np.ones((10, 4), dtype=np.float64))
     bundle = _FakeBundle(model, vocab)
     audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 3, dtype=np.float32)
@@ -727,7 +1161,7 @@ def test_align_words_global_tokenless_words_and_monotonic_overlap() -> None:
 
 
 def test_align_words_global_writes_v6_and_compat_caches(tmp_path: Path) -> None:
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
     model = _RecordingModel(_strong_logits(token_frames=(8, 9, 10)))
     bundle = _FakeBundle(model, vocab)
     audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 2, dtype=np.float32)
@@ -778,7 +1212,7 @@ def test_align_words_global_writes_v6_and_compat_caches(tmp_path: Path) -> None:
 
 
 def test_align_words_global_subdivides_windows_over_60s() -> None:
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
     model = _RecordingModel(_strong_logits(token_frames=(2, 3, 4), frames=10))
     bundle = _FakeBundle(model, vocab)
     audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 80, dtype=np.float32)
@@ -806,7 +1240,7 @@ def test_align_words_global_subdivides_windows_over_60s() -> None:
 
 
 def test_align_words_global_drift_over_1_5s_falls_back_to_whisper() -> None:
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
     model = _RecordingModel(_strong_logits(token_frames=(1, 2, 3), frames=20))
     bundle = _FakeBundle(model, vocab)
     audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 8, dtype=np.float32)
@@ -828,7 +1262,7 @@ def test_align_words_global_drift_over_1_5s_falls_back_to_whisper() -> None:
 
 
 def test_align_words_global_tokenless_middle_word_preserves_neighbors() -> None:
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
     logits = np.zeros((30, 4), dtype=np.float64)
     logits[:, 0] = 8.0
     for frame, token_id in zip(
@@ -865,8 +1299,8 @@ def test_align_words_global_tokenless_middle_word_preserves_neighbors() -> None:
 def test_align_words_global_retries_cuda_oom_on_cpu_and_clears_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
-    model = _RecordingModel(np.zeros((1, 4), dtype=np.float64))
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
+    model = _TorchLikeRecordingModel(np.zeros((1, 4), dtype=np.float64))
     bundle = _FakeBundle(model, vocab)
     audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 2, dtype=np.float32)
     calls: list[str] = []
@@ -891,13 +1325,14 @@ def test_align_words_global_retries_cuda_oom_on_cpu_and_clears_cache(
     assert error is None
     assert calls == ["cuda", "cpu"]
     assert cleared
+    assert model.to_calls == ["cpu"]
     assert nodes[0].align_source == "mms"
 
 
 def test_align_words_global_clears_cuda_cache_per_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
     model = _RecordingModel(np.zeros((1, 4), dtype=np.float64))
     bundle = _FakeBundle(model, vocab)
     audio = np.zeros(aligner.ALIGNER_SAMPLE_RATE * 80, dtype=np.float32)
@@ -953,7 +1388,7 @@ def test_aligner_status_probe_and_unload() -> None:
         assert status["reason"] == "optional_extra_align_not_installed"
     assert aligner.unload_aligner_models() is None
 
-    vocab = {"*": 0, "a": 1, "b": 2, "c": 3}
+    vocab = {"-": 0, "a": 1, "b": 2, "c": 3}
     model = _RecordingModel(np.zeros((5, 4), dtype=np.float64))
     bundle = _FakeBundle(model, vocab)
     probe = aligner.probe_aligner(

@@ -320,7 +320,6 @@ def _forward_emissions(
             if target:
                 try:
                     tensor = tensor.to(target)
-                    model = model.to(target)
                 except (AttributeError, RuntimeError):
                     if target == "cuda":
                         raise
@@ -386,7 +385,7 @@ def _resolve_tokenizer(
             folded = _fold_ascii(label)
             if folded:
                 expanded.setdefault(folded, token_id)
-        for candidate in ("*", "<blank>", "<pad>", "_"):
+        for candidate in ("-", "<blank>", "<pad>", "_"):
             if candidate in expanded:
                 blank_hint = expanded[candidate]
                 break
@@ -479,26 +478,68 @@ def _log_softmax(logits: np.ndarray) -> np.ndarray:
     return shifted - log_sum
 
 
-def _forced_align_tokens(
+def _torchaudio_forced_align_spans(
     log_probs: np.ndarray,
-    token_ids: Sequence[int],
+    tokens: Sequence[int],
     blank_id: int,
-) -> tuple[list[tuple[int, int]], list[float]] | None:
-    tokens = [int(token) for token in token_ids]
-    if log_probs.ndim != 2 or log_probs.shape[0] == 0 or not tokens:
-        return None
-    frames, vocab_size = log_probs.shape
-    if blank_id < 0 or blank_id >= vocab_size:
-        return None
-    if any(token < 0 or token >= vocab_size for token in tokens):
-        return None
+) -> tuple[bool, list[tuple[int, int]] | None]:
+    try:
+        import torch
+        from torchaudio.functional import forced_align as torchaudio_forced_align
+    except ImportError:
+        return False, None
+    if not callable(torchaudio_forced_align):
+        return False, None
+    try:
+        log_tensor = torch.tensor(
+            np.asarray(log_probs, dtype=np.float32),
+            dtype=torch.float32,
+        ).unsqueeze(0)
+        targets = torch.tensor([list(tokens)], dtype=torch.int32)
+        aligned, _scores = torchaudio_forced_align(
+            log_tensor,
+            targets,
+            blank=int(blank_id),
+        )
+    except (TypeError, RuntimeError):
+        return False, None
+    aligned_array = np.asarray(
+        aligned.detach().cpu().numpy()
+        if hasattr(aligned, "detach")
+        else aligned,
+        dtype=np.int64,
+    )
+    if aligned_array.ndim == 2:
+        aligned_array = aligned_array[0]
+    if aligned_array.ndim != 1 or aligned_array.size != log_probs.shape[0]:
+        return True, None
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    frame_count = aligned_array.size
+    for token in tokens:
+        while cursor < frame_count and int(aligned_array[cursor]) == blank_id:
+            cursor += 1
+        if cursor >= frame_count or int(aligned_array[cursor]) != token:
+            return True, None
+        start = cursor
+        while cursor < frame_count and int(aligned_array[cursor]) == token:
+            cursor += 1
+        spans.append((start, cursor))
+    if bool(np.any(aligned_array[cursor:] != blank_id)):
+        return True, None
+    return True, spans
+
+
+def _viterbi_forced_align_spans(
+    log_probs: np.ndarray,
+    tokens: Sequence[int],
+    blank_id: int,
+) -> list[tuple[int, int]] | None:
+    frames = log_probs.shape[0]
     states = [blank_id]
     for token in tokens:
         states.extend([token, blank_id])
     state_count = len(states)
-    if state_count > frames:
-        return None
-
     score = np.full((frames, state_count), -np.inf, dtype=np.float64)
     back = np.full((frames, state_count), -1, dtype=np.int16)
     score[0, 0] = log_probs[0, blank_id]
@@ -543,22 +584,55 @@ def _forced_align_tokens(
         path[frame - 1] = previous_state
 
     spans: list[tuple[int, int]] = []
-    token_scores: list[float] = []
-    for token_index, token_id in enumerate(tokens):
+    for token_index in range(len(tokens)):
         token_state = 2 * token_index + 1
         token_frames = np.flatnonzero(path == token_state)
         if token_frames.size == 0:
             return None
-        start = int(token_frames[0])
-        end = int(token_frames[-1]) + 1
-        spans.append((start, end))
-        probability = float(
-            np.mean(np.exp(log_probs[token_frames, token_id]))
-        )
+        spans.append((int(token_frames[0]), int(token_frames[-1]) + 1))
+    return spans
+
+
+def _token_alignment_scores(
+    log_probs: np.ndarray,
+    tokens: Sequence[int],
+    spans: Sequence[tuple[int, int]],
+) -> list[float]:
+    scores: list[float] = []
+    for token_id, (start, end) in zip(tokens, spans, strict=True):
+        probability = float(np.mean(np.exp(log_probs[start:end, token_id])))
         if not np.isfinite(probability):
             probability = 0.0
-        token_scores.append(max(0.0, min(1.0, probability)))
-    return spans, token_scores
+        scores.append(max(0.0, min(1.0, probability)))
+    return scores
+
+
+def _forced_align_tokens(
+    log_probs: np.ndarray,
+    token_ids: Sequence[int],
+    blank_id: int,
+) -> tuple[list[tuple[int, int]], list[float]] | None:
+    tokens = [int(token) for token in token_ids]
+    if log_probs.ndim != 2 or log_probs.shape[0] == 0 or not tokens:
+        return None
+    frames, vocab_size = log_probs.shape
+    if blank_id < 0 or blank_id >= vocab_size:
+        return None
+    if any(token < 0 or token >= vocab_size for token in tokens):
+        return None
+    if 1 + 2 * len(tokens) > frames:
+        return None
+
+    available, spans = _torchaudio_forced_align_spans(
+        log_probs,
+        tokens,
+        blank_id,
+    )
+    if not available:
+        spans = _viterbi_forced_align_spans(log_probs, tokens, blank_id)
+    if spans is None:
+        return None
+    return spans, _token_alignment_scores(log_probs, tokens, spans)
 
 
 def _attribute(obj: object, name: str, default: object = None) -> object:
@@ -753,21 +827,27 @@ def _compat_entries(words: Sequence[WordNode]) -> dict[str, list[dict[str, objec
             {
                 "index": int(word.word_id),
                 "text": word.text,
-                "start_sample": int(word.phonetic_start_sample),
-                "end_sample": int(word.phonetic_end_sample),
+                "start_sample": int(word.acoustic_start_sample),
+                "end_sample": int(word.acoustic_end_sample),
             }
         )
     return entries
 
 
-def _write_compat_cache(path: Path, words: Sequence[WordNode]) -> None:
+def write_compat_aligned_words(
+    path: Path,
+    words: Sequence[WordNode],
+) -> Path:
+    """Write the compatible ``aligned_words.json`` map atomically."""
+    target = Path(path)
     _write_json_atomic(
-        path,
+        target,
         {
             "version": ALIGNER_CACHE_VERSION,
             "entries": _compat_entries(words),
         },
     )
+    return target
 
 
 def _align_window(
@@ -926,6 +1006,9 @@ def align_words_global(
             and _is_cuda_oom(error)
         ):
             active_device = "cpu"
+            move_to_cpu = getattr(bundle.model, "to", None)
+            if callable(move_to_cpu):
+                bundle.model = move_to_cpu("cpu")
             window_aligned, error = _align_window(
                 word_list,
                 indices,
@@ -991,7 +1074,10 @@ def align_words_global(
 
     if work is not None:
         _write_cache(work / "mms_aligned_words.json", signature, monotonic_nodes)
-        _write_compat_cache(work / "aligned_words.json", monotonic_nodes)
+        write_compat_aligned_words(
+            work / "aligned_words.json",
+            monotonic_nodes,
+        )
     return monotonic_nodes, last_error
 
 

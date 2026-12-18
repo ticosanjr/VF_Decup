@@ -378,7 +378,7 @@ def _transcribe_windows(
         return [], []
     requested_device = "cuda" if detect_cuda_available() else "cpu"
     compute_type = "float16" if requested_device == "cuda" else "int8"
-    model = asr._load_model(
+    model = asr._transcription_model(
         model_size,
         device=requested_device,
         compute_type=compute_type,

@@ -41,7 +41,6 @@ MAX_CLIP_WORDS = 25
 HOTWORD_ECHO_MAX_SEC = 2.2
 HOTWORD_ECHO_RATIO = 0.75
 ISOLATION_GAP_SAMPLES = int(0.5 * SAMPLE_RATE)
-CLICHE_MAX_SEC = 1.5
 RETAKE_WINDOW_WORDS = 80
 RETAKE_WINDOW_SEC = 60.0
 SIMILAR_SENTENCE_RATIO = 0.72
@@ -196,12 +195,6 @@ def _word_token(word: WordNode) -> str:
     return "".join(_tokens(word.norm_text))
 
 
-def _word_duration_sec(word: WordNode) -> float:
-    return (
-        word.acoustic_end_sample - word.acoustic_start_sample
-    ) / SAMPLE_RATE
-
-
 def _numbers_match(left: Sequence[str], right: Sequence[str]) -> bool:
     return [token for token in left if token.isdigit()] == [
         token for token in right if token.isdigit()
@@ -353,6 +346,12 @@ def _mark_hallucinations(
     words_by_clip: dict[int, list[int]] = {}
     for index, word in enumerate(words):
         words_by_clip.setdefault(word.clip_id, []).append(index)
+    speech_clips = [clip for clip in clips if clip.kind == "speech"]
+    edge_clip_ids = (
+        {speech_clips[0].clip_id, speech_clips[-1].clip_id}
+        if speech_clips
+        else set()
+    )
 
     for clip in clips:
         if clip.kind != "speech":
@@ -404,9 +403,20 @@ def _mark_hallucinations(
             if following is not None
             else ISOLATION_GAP_SAMPLES
         )
-        isolated = before_gap >= ISOLATION_GAP_SAMPLES or after_gap >= ISOLATION_GAP_SAMPLES
+        isolated_left = before_gap >= ISOLATION_GAP_SAMPLES
+        isolated_right = after_gap >= ISOLATION_GAP_SAMPLES
+        isolated_both = isolated_left and isolated_right
+        isolated_any = isolated_left or isolated_right
         if token in CLICHE_TOKENS:
-            if _word_duration_sec(word) <= CLICHE_MAX_SEC or isolated:
+            clip_word_count = len(words_by_clip.get(word.clip_id, []))
+            low_confidence = (
+                word.asr_prob is not None and word.asr_prob < 0.5
+            )
+            if clip_word_count <= 2 and (
+                isolated_both
+                or word.clip_id in edge_clip_ids
+                or low_confidence
+            ):
                 _add_word_flag(word, "HALLUCINATION")
             continue
         if word.align_score < 0.15:
@@ -421,7 +431,7 @@ def _mark_hallucinations(
                 finite = segment[np.isfinite(segment)]
                 if finite.size:
                     peak = float(np.max(finite))
-            if isolated and peak <= noise_floor_db + 6.0:
+            if isolated_any and peak <= noise_floor_db + 6.0:
                 _add_word_flag(word, "HALLUCINATION")
 
 
@@ -454,14 +464,14 @@ def _mark_retakes(
 
     def mark_retake(left_indices: Sequence[int], right_indices: Sequence[int]) -> None:
         nonlocal next_group
-        for index in left_indices:
+        all_indices = [*left_indices, *right_indices]
+        same_clip = len({words[index].clip_id for index in all_indices}) == 1
+        for index in all_indices:
             _add_word_flag(words[index], "RETAKE_CANDIDATE")
-            _add_word_flag(words[index], "INTERNAL_RESTART")
-        for index in right_indices:
-            _add_word_flag(words[index], "RETAKE_CANDIDATE")
-            _add_word_flag(words[index], "INTERNAL_RESTART")
+            if same_clip:
+                _add_word_flag(words[index], "INTERNAL_RESTART")
         involved_clips: list[AtomicClip] = []
-        for index in [*left_indices, *right_indices]:
+        for index in all_indices:
             clip = clip_by_id.get(words[index].clip_id)
             if clip is not None and clip not in involved_clips:
                 involved_clips.append(clip)
@@ -479,7 +489,8 @@ def _mark_retakes(
         for clip in involved_clips:
             clip.retake_group = group
             _add_clip_flag(clip, "RETAKE_CANDIDATE")
-            _add_clip_flag(clip, "INTERNAL_RESTART")
+            if same_clip:
+                _add_clip_flag(clip, "INTERNAL_RESTART")
 
     for right_start in range(1, len(words)):
         lookback = max(0, right_start - RETAKE_WINDOW_WORDS)
@@ -508,13 +519,34 @@ def _mark_retakes(
             left_seq = tokens[left_start : left_start + max_prefix]
             right_seq = tokens[right_start : right_start + max_prefix]
             content_matches = _content_prefix_matches(left_seq, right_seq)
-            if exact_prefix < 3 and content_matches < 2:
-                continue
             prefix_span = max(exact_prefix, 2)
+            left_ext = tokens[
+                left_start : min(
+                    right_start,
+                    left_start + prefix_span + 4,
+                )
+            ]
+            right_ext = tokens[
+                right_start : min(
+                    len(words),
+                    right_start + prefix_span + 4,
+                )
+            ]
+            if _is_enumeration_pair(left_ext, right_ext):
+                continue
+            if exact_prefix >= 3:
+                prefix_tokens = tokens[
+                    left_start : left_start + exact_prefix
+                ]
+                if not any(
+                    token and token not in STOPWORDS
+                    for token in prefix_tokens
+                ):
+                    continue
+            elif content_matches < 2:
+                continue
             left_compare = tokens[left_start : left_start + prefix_span]
             right_compare = tokens[right_start : right_start + prefix_span]
-            if _is_enumeration_pair(left_compare, right_compare):
-                continue
             if not _numbers_match(left_compare, right_compare):
                 continue
             if not _ordinals_match(left_compare, right_compare):
@@ -523,8 +555,6 @@ def _mark_retakes(
             if right_start + length > len(words):
                 length = len(words) - right_start
             if length < 2:
-                continue
-            if exact_prefix < 3 and content_matches < 2:
                 continue
             left_indices = list(range(left_start, min(len(words), left_start + length)))
             right_indices = list(range(right_start, min(len(words), right_start + length)))
@@ -652,17 +682,14 @@ def build_word_graph(
     words: list[WordNode] = []
     for index, word in enumerate(expanded):
         sentence_end = bool(TERMINAL_RE.search(word.text.strip()))
-        updated = word.model_copy(
-            update={
-                "word_id": index,
-                "phonetic_start_sample": word.phonetic_start_sample,
-                "phonetic_end_sample": word.phonetic_end_sample,
-                "acoustic_start_sample": word.phonetic_start_sample,
-                "acoustic_end_sample": word.phonetic_end_sample,
-                "is_sentence_end": sentence_end,
-            }
+        words.append(
+            word.model_copy(
+                update={
+                    "word_id": index,
+                    "is_sentence_end": sentence_end,
+                }
+            )
         )
-        words.append(updated)
 
     offset_sec = max(-AV_OFFSET_MAX_SEC, min(av_start_offset_sec, AV_OFFSET_MAX_SEC))
     offset_samples = int(round(offset_sec * SAMPLE_RATE))

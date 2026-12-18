@@ -247,7 +247,8 @@ def expand_word_acoustic_bounds(
     never used to expand the left edge. The right edge follows broadband RMS or
     active fricative-band energy when the normalized word ends in a fricative /
     sibilant (or VAD confirms speech), preserving weak trailing ``/s/`` sounds
-    while avoiding breath/noise tails in non-fricative words.
+    while avoiding breath/noise tails in non-fricative words. Only the
+    ``acoustic_*`` bounds are updated; ``phonetic_*`` anchors stay immutable.
     """
     rms = np.asarray(rms_db_10ms, dtype=np.float64)
     hf_rms = np.asarray(hf_rms_db_10ms, dtype=np.float64)
@@ -323,14 +324,17 @@ def expand_word_acoustic_bounds(
             used += 1
         new_end = cursor
 
-        if new_start == start and new_end == end:
+        if (
+            new_start == int(word.acoustic_start_sample)
+            and new_end == int(word.acoustic_end_sample)
+        ):
             expanded.append(word)
         else:
             expanded.append(
                 word.model_copy(
                     update={
-                        "phonetic_start_sample": new_start,
-                        "phonetic_end_sample": new_end,
+                        "acoustic_start_sample": new_start,
+                        "acoustic_end_sample": new_end,
                     }
                 )
             )
@@ -381,79 +385,3 @@ def snap_coarticulation_cut(
     return max(min_sample, min(center, max_sample))
 
 
-def snap_clip_boundaries(
-    start_sample: int,
-    end_sample: int,
-    rms_db_10ms: np.ndarray,
-    *,
-    noise_floor_db: float,
-    media_samples: int,
-    close_margin_db: float = 4.5,
-    max_expand_left_ms: int = 120,
-    max_expand_right_ms: int = 220,
-    hf_rms_db_10ms: np.ndarray | None = None,
-    hf_noise_floor_db: float | None = None,
-) -> tuple[int, int, bool, bool]:
-    """Compatibility helper expanding clip boundaries across either band."""
-    values = np.asarray(rms_db_10ms, dtype=np.float64)
-    if values.ndim != 1 or values.size == 0:
-        return start_sample, end_sample, False, False
-
-    hf_values: np.ndarray | None = None
-    if hf_rms_db_10ms is not None:
-        candidate = np.asarray(hf_rms_db_10ms, dtype=np.float64)
-        if candidate.ndim != 1:
-            raise ValueError("hf_rms_db_10ms must be a 1-D array")
-        if candidate.size:
-            hf_values = candidate
-
-    close_threshold = float(noise_floor_db) + close_margin_db
-    hf_threshold: float | None = None
-    if hf_values is not None:
-        hf_floor = (
-            estimate_hf_noise_floor_db(hf_values)
-            if hf_noise_floor_db is None
-            else float(hf_noise_floor_db)
-        )
-        hf_threshold = hf_floor + HF_ACTIVE_MARGIN_DB
-
-    start_sample = max(0, min(int(start_sample), media_samples))
-    end_sample = max(start_sample, min(int(end_sample), media_samples))
-
-    def active(index: int) -> bool:
-        if index < 0 or index >= values.size:
-            return False
-        value = values[index]
-        if bool(np.isfinite(value) and value > close_threshold):
-            return True
-        if hf_values is None or hf_threshold is None or index >= hf_values.size:
-            return False
-        hf_value = hf_values[index]
-        return bool(np.isfinite(hf_value) and hf_value > hf_threshold)
-
-    left_limit = max(0, max_expand_left_ms // 10)
-    right_limit = max(0, max_expand_right_ms // 10)
-    new_start = start_sample
-    new_end = end_sample
-
-    start_bin = start_sample // BIN_SAMPLES
-    if left_limit > 0 and active(start_bin):
-        left_bins = 1
-        index = start_bin - 1
-        while left_bins < left_limit and active(index):
-            left_bins += 1
-            index -= 1
-        new_start = max(0, start_sample - left_bins * BIN_SAMPLES)
-
-    end_bin = max(0, (end_sample - 1) // BIN_SAMPLES)
-    if right_limit > 0 and end_sample > 0 and active(end_bin):
-        right_bins = 1
-        index = end_bin + 1
-        while right_bins < right_limit and active(index):
-            right_bins += 1
-            index += 1
-        new_end = min(media_samples, end_sample + right_bins * BIN_SAMPLES)
-
-    protected_left = new_start < start_sample
-    protected_right = new_end > end_sample
-    return new_start, new_end, protected_left, protected_right

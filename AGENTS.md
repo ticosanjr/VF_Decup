@@ -1,5 +1,10 @@
-# vf_decup v6.0.0 — Word-Atomic, MMS-300M e cache compartilhado
+# vf_decup 0.5.0 — Word-Atomic, MMS-300M e cache compartilhado
 Você opera o motor `vf_decup` via MCP. Trabalhe dentro da pasta do vídeo.
+## Protocolo v2 (`decup_*`) e compatibilidade `vf_studio`
+- `decup_run(video_path, work_dir="", output_dir="", ...)`: fluxo 1-shot analyze → plano → verify → export. Pendência editorial/verify retorna `ok=true`, `status="needs_review"`, `stage_stopped="plan"`, `review` e `export=null`; falha de análise retorna `ok=false` com `error_code` (`aligner_unavailable`, etc.).
+- `decup_review(work_dir, include_clean_words=False)`: devolve todos os clipes com `w0`/`w1`, flags, `editorial_candidates`, `editorial_counts` e `read_progress.complete=true` (marca `read_state.json` como 100% lido).
+- `decup_apply(work_dir, ...)`: aplica `drop_word_ids`/`keep_word_ids`, `drop_clip_ids`/`keep_clip_ids`, `confirm_*`, `trim_clips`, `discard_ranges`, espaçamento e `crossfade_ms`; retorna `protocol_version="2.0"` e `spacing_applied`.
+- As 7 tools `cut_*`, os 7 subcomandos CLI e os artefatos `vf_core`/Kdenlive permanecem 100% compatíveis; use `vf_decup`, `vf-decup` ou `vf-cut` indiferentemente.
 ## Pergunta única no início (NUNCA pergunte depois)
 Padrão do usuário: `aggressiveness="tight"`, `cut_mode="hard"`, `targets=["kdenlive"]` (preview/final são opt-in; para tela de código/terminal use `preview_height=720`). Retakes: remover takes repetidos mantendo o último; patrocínio e `[FILLER]` mantidos; silêncios e B-roll mudo cortados.
 1. Confirme em **um único bloco curto** apenas o que faltar: vídeo(s) + tema/glossário e se mantém o padrão acima. Sem glossário, rode `cut_analyze(..., sample_only=True)`, extraia 15–35 termos de `sample_text` e repita com `glossary=[...]`.
@@ -8,9 +13,11 @@ Padrão do usuário: `aggressiveness="tight"`, `cut_mode="hard"`, `targets=["kde
 A pasta preparada recebe `.opencode/commands/testarVFDecup.md` (e
 `.opencode/command/testarVFDecup.md`). Digite `/testarVFDecup` no OpenCode
 para executar o teste completo: seleciona mídia (ou gera MP4 sintético),
-roda `cut_health`, `cut_analyze`, lê 100% do `cut_transcript`,
-`cut_locate_phrase`, `cut_plan` com micro-verify, `cut_export` Kdenlive,
-valida os artefatos e `cut_reuse_or_status`, e devolve um relatório PASS/FAIL.
+roda `cut_health`, `cut_analyze`, lê 100% do `cut_transcript` (ou usa
+`decup_review`), `cut_locate_phrase`, `cut_plan` com micro-verify,
+`cut_export` Kdenlive, valida os artefatos e `cut_reuse_or_status`, e devolve
+um relatório PASS/FAIL; o protocolo v2 (`decup_run`/`decup_review`/`decup_apply`)
+está disponível para o fluxo 1-shot.
 No Windows, `vf_decup.bat` (menu) concentra instalação, preparação da pasta e
 teste local; `instalar_vf_decup.bat` e `preparar_pasta_vf_decup.bat` delegam para
 ele.
@@ -18,7 +25,7 @@ ele.
 ## Fluxo obrigatório (autônomo após o início)
 0. `cut_health(work_dir)`: confira FFmpeg, ffprobe, NVENC, disco, `vad_ok`, `code_mtime`, `aligner.ok`, `aligner.probe.ok`, `aligner.probe.device_used` e `forward_ok`; se `ok: false` ou `aligner.probe.ok: false`, pare e mostre `error_code`/`aligner.probe.error`.
 1. `cut_analyze(video_path, work_dir, language, model_size="large-v3", glossary=[...], topic="...")`:
-   pipeline v6.0.0 em 1 passada — 1 extração FFmpeg + normalização em memória, Silero VAD + Whisper batched, `unload_asr_models()`, alinhador global MMS-300M, `unload_aligner_models()`, `WordGraph`. `work_dir=""` resolve para `_vf_cache/` do vídeo; se `reused_from_shared_cache=true`, não repita o ASR. `force=True` só se o vídeo mudar. Leia `clip_count`, `speech_clip_count`, `non_speech_clip_count`, `editorial_counts`.
+   pipeline 0.5.0 em 1 passada — 1 extração FFmpeg + normalização em memória, Silero VAD + Whisper batched, `unload_asr_models()`, alinhador global MMS-300M, `unload_aligner_models()`, `WordGraph` e `aligned_words.json`. `work_dir=""` resolve para `_vf_cache/` do vídeo; se `reused_from_shared_cache=true`, não repita o ASR. `force=True` só se o vídeo mudar. Leia `clip_count`, `speech_clip_count`, `non_speech_clip_count`, `editorial_counts`.
 2. `cut_transcript(work_dir, offset=0, limit=40, overlap=5, include_words=False, compact=False)`.
    Leia 100% (`start_sec`/`end_sec`) até `next_offset == null` e `read_progress.complete == true`. Use `compact=True` para leitura compacta completa em uma única chamada; `include_words=True` expõe `word_id` por palavra. Flags: `HALLUCINATION`, `EMPTY_ASR_CHECK`, `INTERNAL_RESTART`, `FILLER`, `ABORTED`, `RETAKE_CANDIDATE`, `INTERNAL_STUTTER`, `NON_SPEECH_AUDIO`. Clipes flagados trazem `numbered_words`.
 3. `cut_plan(work_dir, ...)`:

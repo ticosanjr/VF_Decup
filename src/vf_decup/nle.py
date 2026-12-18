@@ -75,19 +75,19 @@ def _kdenlive_audio_clips(plan: CutPlan) -> list[KdenliveClipItem]:
             segment.audio_source_in_sample,
             plan,
         )
-        source_out = _samples_to_frames(
-            segment.audio_source_out_sample,
-            plan,
-        )
-        duration = max(1, source_out - source_in)
         timeline_in = _samples_to_frames(
             segment.audio_timeline_in_sample,
+            plan,
+        )
+        timeline_out = _samples_to_frames(
+            segment.audio_timeline_out_sample,
             plan,
         )
         if previous_end >= 0:
             timeline_in = previous_end
         else:
             timeline_in = max(0, timeline_in)
+        duration = max(1, timeline_out - timeline_in)
         previous_end = timeline_in + duration
         fade_in_raw = (
             max(1, _samples_to_frames(segment.fade_in_samples, plan))

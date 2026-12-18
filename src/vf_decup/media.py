@@ -23,9 +23,6 @@ import numpy as np
 from vf_core.audio import _extract_last_json as _core_extract_last_json
 from vf_core.audio import _measure_payload as _core_measure_payload
 from vf_core.audio import measure_loudness as _core_measure_loudness
-from vf_core.audio import (
-    normalize_loudness_2pass as _core_normalize_loudness_2pass,
-)
 from vf_core.audio import read_wav_mono_float32 as _core_read_wav_mono_float32
 from vf_core.ffmpeg import CoreMediaError
 from vf_core.ffmpeg import _with_stdin_guards as _core_with_stdin_guards
@@ -39,7 +36,7 @@ from vf_core.nvenc import nvenc_args as _core_nvenc_args
 from vf_core.nvenc import probe_nvenc as _core_probe_nvenc
 from vf_core.workspace import write_text_atomic
 
-from .acoustic import compute_rms_and_hf_10ms, find_valley_midpoint
+from .acoustic import compute_rms_and_hf_10ms
 from .models import ANALYSIS_SAMPLE_RATE, MediaInfo
 
 FFMPEG_INSTALL_HINT = (
@@ -109,15 +106,6 @@ class AnalysisAssets:
     applied_gain_db: float = 0.0
     output_lufs: float = 0.0
     norm_version: str = NORM_VERSION
-
-
-@dataclass(frozen=True, slots=True)
-class RmsValleySplit:
-    split_sec: float
-    valley_db: float
-    contrast_db: float
-    safe_to_cut: bool
-    duration_ms: float = 0.0
 
 
 _DLL_DIRECTORY_HANDLES: list[object] = []
@@ -213,7 +201,10 @@ def _run(
 
 
 def _ffmpeg_timeout(duration_sec: float | None) -> int:
-    raw = os.environ.get("VF_DECUP_FFMPEG_TIMEOUT", "")
+    raw = os.environ.get("VF_DECUP_FFMPEG_TIMEOUT") or os.environ.get(
+        "VF_CUT_FFMPEG_TIMEOUT",
+        "",
+    )
     if raw:
         try:
             configured = int(raw)
@@ -416,20 +407,16 @@ def normalize_audio_linear_mem(
     )
 
 
-def _write_wav_16k_atomic(path: Path, samples: np.ndarray) -> None:
+def _write_pcm16_wav_atomic(path: Path, pcm: np.ndarray) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    pcm = np.clip(
-        np.round(np.asarray(samples, dtype=np.float64) * 32767.0),
-        -32768.0,
-        32767.0,
-    ).astype("<i2")
+    data = np.asarray(pcm, dtype="<i2")
     temporary = path.with_name(f".{path.stem}.{uuid4().hex}.tmp{path.suffix}")
     try:
         with wave.open(str(temporary), "wb") as handle:
             handle.setnchannels(1)
             handle.setsampwidth(2)
             handle.setframerate(ANALYSIS_SAMPLE_RATE)
-            handle.writeframes(pcm.tobytes())
+            handle.writeframes(data.tobytes())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -577,9 +564,15 @@ def ensure_analysis_assets(
         raw_wav.unlink(missing_ok=True)
 
     normalized, input_db, gain_db, output_db = normalize_audio_linear_mem(extracted)
-    _write_wav_16k_atomic(wav_path, normalized)
-    written_audio = load_wav_16k_float32(wav_path)
-    rms, hf_rms = compute_rms_and_hf_10ms(written_audio)
+    pcm = np.clip(
+        np.round(normalized * 32767.0),
+        -32768.0,
+        32767.0,
+    ).astype("<i2")
+    _write_pcm16_wav_atomic(wav_path, pcm)
+    rms, hf_rms = compute_rms_and_hf_10ms(
+        (pcm / 32768.0).astype(np.float64)
+    )
     _save_npy_atomic(rms_path, rms)
     _save_npy_atomic(hf_rms_path, hf_rms)
 
@@ -966,71 +959,6 @@ def extract_analysis_wav(
     return output
 
 
-def compute_rms_db_10ms(
-    wav_path: str | Path,
-    *,
-    window_ms: int = 10,
-    sample_rate: int | None = None,
-) -> np.ndarray:
-    if window_ms <= 0:
-        raise ValueError("window_ms must be positive")
-
-    source = Path(wav_path)
-    if not source.is_file():
-        raise MediaError(f"wav file not found: {source}")
-
-    with wave.open(str(source), "rb") as handle:
-        channels = handle.getnchannels()
-        sample_width = handle.getsampwidth()
-        rate = handle.getframerate()
-        raw = handle.readframes(handle.getnframes())
-
-    if sample_width != 2:
-        raise MediaError("RMS analysis expects 16-bit PCM")
-    if sample_rate is not None and rate != sample_rate:
-        raise MediaError(f"expected {sample_rate} Hz, got {rate} Hz")
-
-    bytes_per_frame = 2 * channels
-    raw = raw[: len(raw) - (len(raw) % bytes_per_frame)]
-    samples = np.frombuffer(raw, dtype="<i2")
-    if channels > 1:
-        samples = samples.reshape(-1, channels).mean(axis=1)
-    samples = samples.astype(np.float64)
-
-    window = max(1, int(round(rate * window_ms / 1000.0)))
-    usable = (len(samples) // window) * window
-    if usable == 0:
-        return np.empty(0, dtype=np.float64)
-
-    blocks = samples[:usable].reshape(-1, window)
-    rms = np.sqrt(np.mean(blocks * blocks, axis=1))
-    db = 20.0 * np.log10(np.maximum(rms, 1e-9) / 32768.0)
-    return np.maximum(db, -80.0)
-
-
-def find_rms_valley_between(
-    rms_db: np.ndarray,
-    start_sec: float,
-    end_sec: float,
-    *,
-    min_margin_sec: float = 0.06,
-) -> RmsValleySplit:
-    """Delegate valley detection to the acoustic plateau-midpoint helper."""
-    valley = find_valley_midpoint(
-        rms_db,
-        start_sec,
-        end_sec,
-        min_margin_sec=min_margin_sec,
-    )
-    return RmsValleySplit(
-        split_sec=valley.split_sec,
-        valley_db=valley.valley_db,
-        contrast_db=valley.contrast_db,
-        safe_to_cut=valley.safe_to_cut,
-        duration_ms=valley.duration_ms,
-    )
-
-
 def _short_reason(error: BaseException, limit: int = 300) -> str:
     text = " ".join(str(error).split())
     return text if len(text) <= limit else text[: limit - 3] + "..."
@@ -1123,186 +1051,3 @@ def measure_loudness(
     except CoreMediaError as exc:
         raise _translate_core_error(exc) from exc
     return float(integrated)
-
-
-def normalize_analysis_wav_linear(
-    raw_wav: str | Path,
-    out_wav: str | Path,
-    *,
-    target_lufs: float = -16.0,
-) -> dict[str, float]:
-    """Apply a constant linear gain (no pumping) to the analysis WAV."""
-    source = Path(raw_wav)
-    output = Path(out_wav)
-    if not source.is_file():
-        raise MediaError(f"analysis wav not found: {source}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-
-    input_lufs, _ = measure_loudness_details(
-        source,
-        target_lufs=target_lufs,
-    )
-    gain_db = max(-12.0, min(20.0, target_lufs - input_lufs))
-    ffmpeg = find_ffmpeg()
-    temporary = output.with_name(f".{output.stem}.{uuid4().hex}.tmp{output.suffix}")
-    try:
-        _run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                str(source),
-                "-af",
-                (
-                    f"volume={gain_db:.2f}dB,"
-                    "alimiter=limit=0.841395:level=false,"
-                    "aresample=16000"
-                ),
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                str(temporary),
-            ],
-            timeout=_ffmpeg_timeout(source.stat().st_size / 32_000.0),
-            stage="normalize_analysis",
-        )
-        os.replace(temporary, output)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-    output_lufs, _ = measure_loudness_details(
-        output,
-        target_lufs=target_lufs,
-    )
-    return {
-        "input_lufs": input_lufs,
-        "applied_gain_db": gain_db,
-        "output_lufs": output_lufs,
-    }
-
-
-def normalize_loudness_single_pass(
-    source_path: str | Path,
-    output_path: str | Path,
-    *,
-    target_lufs: float = -16.0,
-    true_peak: float = -1.5,
-    lra: float = 11.0,
-) -> float:
-    source = Path(source_path)
-    output = Path(output_path)
-    if not source.is_file():
-        raise MediaError(f"source wav not found: {source}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-
-    ffmpeg = find_ffmpeg()
-    corrected_path: Path | None = None
-    try:
-        temporary = output.with_name(f".{output.stem}.{uuid4().hex}.tmp{output.suffix}")
-        _run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                str(source),
-                "-af",
-                (
-                    f"loudnorm=I={target_lufs}:TP={true_peak}:LRA={lra}"
-                    ":linear=false,aresample=48000"
-                ),
-                "-c:a",
-                "pcm_s24le",
-                "-ar",
-                "48000",
-                str(temporary),
-            ],
-            timeout=_ffmpeg_timeout(source.stat().st_size / 96_000.0),
-        )
-
-        measured = measure_loudness(
-            temporary,
-            target_lufs=target_lufs,
-            true_peak=true_peak,
-            lra=lra,
-        )
-        correction = target_lufs - measured
-        if abs(correction) > 1.0:
-            corrected = output.with_name(f".{output.stem}.{uuid4().hex}.corrected{output.suffix}")
-            corrected_path = corrected
-            _run(
-                [
-                    ffmpeg,
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-i",
-                    str(temporary),
-                    "-af",
-                    f"volume={correction:.3f}dB,aresample=48000",
-                    "-c:a",
-                    "pcm_s24le",
-                    "-ar",
-                    "48000",
-                    str(corrected),
-                ],
-                timeout=_ffmpeg_timeout(source.stat().st_size / 96_000.0),
-            )
-            temporary.unlink(missing_ok=True)
-            temporary = corrected
-            measured = measure_loudness(
-                temporary,
-                target_lufs=target_lufs,
-                true_peak=true_peak,
-                lra=lra,
-            )
-
-        os.replace(temporary, output)
-        return measured
-    finally:
-        temporary.unlink(missing_ok=True)
-        if corrected_path is not None:
-            corrected_path.unlink(missing_ok=True)
-
-
-def normalize_loudness_2pass(
-    source_path: str | Path,
-    output_path: str | Path,
-    *,
-    target_lufs: float = -16.0,
-    true_peak: float = -2.0,
-    lra: float = 9.0,
-) -> float:
-    source = Path(source_path)
-    output = Path(output_path)
-    if not source.is_file():
-        raise MediaError(f"source wav not found: {source}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        result = _core_normalize_loudness_2pass(
-            source,
-            output,
-            target_lufs=target_lufs,
-            true_peak_dbtp=true_peak,
-            sample_rate=48000,
-        )
-        measured = float(result["output_lufs"])
-        if abs(target_lufs - measured) > 0.7:
-            measured = measure_loudness(
-                output,
-                target_lufs=target_lufs,
-                true_peak=true_peak,
-                lra=lra,
-            )
-    except CoreMediaError as exc:
-        raise _translate_core_error(exc) from exc
-    return measured

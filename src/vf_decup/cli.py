@@ -18,11 +18,14 @@ from . import __version__  # noqa: E402
 from .mcp_server import (  # noqa: E402
     ExportTarget,
     _analyze_impl,
+    _apply_impl,
     _export_impl,
     _health_impl,
     _locate_phrase_impl,
     _plan_impl,
     _reuse_or_status_impl,
+    _review_impl,
+    _run_impl,
     _transcript_impl,
 )
 
@@ -187,6 +190,124 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
     )
 
+    review = subparsers.add_parser("review")
+    review.add_argument("work_dir")
+    review.add_argument("--include-clean-words", action="store_true")
+
+    apply = subparsers.add_parser("apply")
+    apply.add_argument("work_dir")
+    apply.add_argument(
+        "--aggressiveness",
+        choices=["relaxed", "balanced", "tight"],
+        default="tight",
+    )
+    apply.add_argument("--word-gap-ms", type=int)
+    apply.add_argument("--sentence-gap-ms", type=int)
+    apply.add_argument("--min-cut-silence-ms", type=int)
+    apply.add_argument("--edge-guard-ms", type=int)
+    apply.add_argument("--crossfade-ms", type=int)
+    apply.add_argument(
+        "--cut-mode",
+        choices=["hard", "j_cut", "l_cut"],
+        default="hard",
+    )
+    apply.add_argument("--cut-offset-ms", type=int, default=120)
+    apply.add_argument("--drop-word-id", action="append", type=int, default=[])
+    apply.add_argument("--keep-word-id", action="append", type=int, default=[])
+    apply.add_argument("--drop-clip-id", action="append", type=int, default=[])
+    apply.add_argument("--keep-clip-id", action="append", type=int, default=[])
+    apply.add_argument(
+        "--confirm-drop-clip-id",
+        action="append",
+        type=int,
+        default=[],
+    )
+    apply.add_argument(
+        "--confirm-verify-clip-id",
+        action="append",
+        type=int,
+        default=[],
+    )
+    apply.add_argument(
+        "--trim-clips",
+        action="append",
+        default=[],
+        help="ClipTrim JSON object/list or @caminho.json (PT-BR safe).",
+    )
+    apply.add_argument(
+        "--discard-ranges",
+        action="append",
+        default=[],
+        help="DiscardRange JSON object/list or @caminho.json.",
+    )
+    apply.add_argument(
+        "--mode",
+        choices=["merge", "replace"],
+        default="merge",
+    )
+    apply.add_argument(
+        "--auto-clean",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    apply.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    apply.add_argument(
+        "--full-verify",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    apply.add_argument("--dry-run", action="store_true")
+
+    run = subparsers.add_parser("run")
+    run.add_argument("video_path")
+    run.add_argument("work_dir", nargs="?", default="")
+    run.add_argument("--output-dir", default="")
+    run.add_argument("--language", default="pt")
+    run.add_argument("--model-size", default="large-v3")
+    run.add_argument("--glossary", action="append", default=[])
+    run.add_argument("--topic", default="")
+    run.add_argument("--channel-profile", default="")
+    run.add_argument(
+        "--aggressiveness",
+        choices=["relaxed", "balanced", "tight"],
+        default="tight",
+    )
+    run.add_argument("--word-gap-ms", type=int)
+    run.add_argument("--sentence-gap-ms", type=int)
+    run.add_argument("--min-cut-silence-ms", type=int)
+    run.add_argument("--edge-guard-ms", type=int)
+    run.add_argument(
+        "--cut-mode",
+        choices=["hard", "j_cut", "l_cut"],
+        default="hard",
+    )
+    run.add_argument(
+        "--target",
+        action="append",
+        choices=["kdenlive", "preview", "final"],
+        default=None,
+    )
+    run.add_argument(
+        "--auto-clean",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    run.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    run.add_argument(
+        "--full-verify",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    run.add_argument("--force", action="store_true")
+
     export = subparsers.add_parser("export")
     export.add_argument("work_dir")
     export.add_argument("--output-dir", default="")
@@ -286,6 +407,77 @@ def main(argv: list[str] | None = None) -> int:
                 args.query,
                 near_sec=args.near_sec,
                 max_matches=args.max_matches,
+            )
+        elif args.command == "review":
+            payload = _review_impl(
+                args.work_dir,
+                include_clean_words=args.include_clean_words,
+            )
+        elif args.command == "apply":
+            payload = _apply_impl(
+                args.work_dir,
+                aggressiveness=args.aggressiveness,
+                word_gap_ms=args.word_gap_ms,
+                sentence_gap_ms=args.sentence_gap_ms,
+                min_cut_silence_ms=args.min_cut_silence_ms,
+                edge_guard_ms=args.edge_guard_ms,
+                crossfade_ms=args.crossfade_ms,
+                cut_mode=args.cut_mode,
+                cut_offset_ms=args.cut_offset_ms,
+                drop_word_ids=args.drop_word_id,
+                keep_word_ids=args.keep_word_id,
+                drop_clip_ids=args.drop_clip_id,
+                keep_clip_ids=args.keep_clip_id,
+                confirm_drop_clip_ids=args.confirm_drop_clip_id,
+                confirm_verify_clip_ids=args.confirm_verify_clip_id,
+                trim_clips=(
+                    [
+                        item
+                        for value in args.trim_clips
+                        for item in _parse_json_items(value, "--trim-clips")
+                    ]
+                    if args.trim_clips
+                    else None
+                ),
+                discard_ranges=(
+                    [
+                        item
+                        for value in args.discard_ranges
+                        for item in _parse_json_items(
+                            value,
+                            "--discard-ranges",
+                        )
+                    ]
+                    if args.discard_ranges
+                    else None
+                ),
+                mode=args.mode,
+                auto_clean=args.auto_clean,
+                verify=args.verify,
+                full_verify=args.full_verify,
+                dry_run=args.dry_run,
+            )
+        elif args.command == "run":
+            payload = _run_impl(
+                args.video_path,
+                args.work_dir,
+                args.output_dir,
+                language=args.language,
+                model_size=args.model_size,
+                glossary=args.glossary,
+                topic=args.topic,
+                channel_profile=args.channel_profile,
+                aggressiveness=args.aggressiveness,
+                word_gap_ms=args.word_gap_ms,
+                sentence_gap_ms=args.sentence_gap_ms,
+                min_cut_silence_ms=args.min_cut_silence_ms,
+                edge_guard_ms=args.edge_guard_ms,
+                cut_mode=args.cut_mode,
+                targets=list(args.target) if args.target else None,
+                auto_clean=args.auto_clean,
+                verify=args.verify,
+                full_verify=args.full_verify,
+                force=args.force,
             )
         elif args.command == "plan":
             payload = _plan_impl(

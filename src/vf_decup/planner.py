@@ -712,8 +712,12 @@ def _build_spans(
             else word_min_cut
         )
         half = target_gap // 2
-        desired_left = max(edge_guard, half)
-        desired_right = max(edge_guard, target_gap - half)
+        if target_gap >= 2 * edge_guard:
+            desired_left = half
+            desired_right = target_gap - half
+        else:
+            desired_left = max(edge_guard, half)
+            desired_right = max(edge_guard, target_gap - half)
         if between:
             first_dropped = min(
                 between,
@@ -1510,6 +1514,28 @@ def _token_similar_local(left: str, right: str) -> bool:
     return SequenceMatcher(None, left, right).ratio() >= 0.80
 
 
+def _exclusively_hallucination_clip_ids(
+    graph: WordGraph,
+    word_nodes: Sequence[WordNode],
+) -> set[int]:
+    speech_clip_ids = {
+        clip.clip_id for clip in graph.clips if clip.kind == "speech"
+    }
+    flags_by_clip: dict[int, set[str]] = {}
+    for clip in graph.clips:
+        if clip.kind != "speech":
+            continue
+        flags_by_clip.setdefault(clip.clip_id, set()).update(clip.flags)
+    for word in word_nodes:
+        if word.clip_id in speech_clip_ids:
+            flags_by_clip.setdefault(word.clip_id, set()).update(word.flags)
+    return {
+        clip_id
+        for clip_id in speech_clip_ids
+        if flags_by_clip.get(clip_id) == {"HALLUCINATION"}
+    }
+
+
 def _destructive_drop_warnings(
     graph: WordGraph,
     word_nodes: Sequence[WordNode],
@@ -1695,6 +1721,22 @@ def _build_once(
     for word in word_nodes:
         word.dropped = False
         word.drop_reason = None
+    exclusive_hallucination_clip_ids = (
+        _exclusively_hallucination_clip_ids(graph, word_nodes)
+        if auto_drop_hallucinations
+        else set()
+    )
+    effective_manual_drop_ids = (
+        set(state.manual_drop_ids) - exclusive_hallucination_clip_ids
+    )
+    exclusive_word_ids = {
+        word.word_id
+        for word in word_nodes
+        if word.clip_id in exclusive_hallucination_clip_ids
+    }
+    effective_manual_drop_word_ids = (
+        set(state.manual_drop_word_ids) - exclusive_word_ids
+    )
     clip_by_id = {clip.clip_id: clip for clip in graph.clips}
     media_samples = graph.duration_samples or media.duration_samples
     non_speech_units = [
@@ -1709,14 +1751,14 @@ def _build_once(
     ]
 
     for word in word_nodes:
-        if word.clip_id in state.manual_drop_ids:
+        if word.clip_id in effective_manual_drop_ids:
             word.dropped = True
             word.drop_reason = "discard"
-        elif word.word_id in state.manual_drop_word_ids:
+        elif word.word_id in effective_manual_drop_word_ids:
             word.dropped = True
             word.drop_reason = "discard"
     for unit in non_speech_units:
-        if unit.clip_id in state.manual_drop_ids:
+        if unit.clip_id in effective_manual_drop_ids:
             unit.dropped = True
             unit.drop_reason = "discard"
 
@@ -1892,13 +1934,13 @@ def _build_once(
     destructive = _destructive_drop_warnings(
         graph,
         word_nodes,
-        state.manual_drop_ids,
+        effective_manual_drop_ids,
         state.confirm_drop_clip_ids,
     )
     broken = _broken_continuity_warnings(
         graph,
         word_nodes,
-        state.manual_drop_ids,
+        effective_manual_drop_ids,
     )
     plan = plan.model_copy(
         update={

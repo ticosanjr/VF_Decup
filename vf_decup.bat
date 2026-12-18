@@ -26,7 +26,7 @@ exit /b 2
 
 :menu
 echo ==================================================
-echo  vf_decup v6.0.0 - Word-Atomic / MCP / teste completo
+echo  vf_decup v0.5.0 - Word-Atomic / MCP / teste completo
 echo ==================================================
 echo  1) Instalar ou atualizar o vf_decup (uv + FFmpeg + align)
 echo  2) Preparar pasta de edicao para o MCP (/testarVFDecup)
@@ -94,7 +94,7 @@ call :ensure_uv
 if errorlevel 1 exit /b 1
 call :ensure_ffmpeg
 if errorlevel 1 exit /b 1
-echo [install] Sincronizando vf_decup v6.0.0 com extra align (torch + torchaudio/MMS-300M)...
+echo [install] Sincronizando vf_decup v0.5.0 com extra align (torch + torchaudio/MMS-300M)...
 uv sync --project "%ROOT%" --extra align
 if errorlevel 1 (
     echo ERRO: uv sync falhou.
@@ -151,7 +151,7 @@ exit /b 0
 set "TARGET=%~2"
 call :do_install
 if errorlevel 1 goto :fail
-echo [test] Rodando suite de testes do vf_decup v6.0.0...
+echo [test] Rodando suite de testes do vf_decup v0.5.0...
 uv run --project "%ROOT%" pytest -q
 if errorlevel 1 (
     echo ERRO: a suite de testes falhou.

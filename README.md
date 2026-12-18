@@ -1,4 +1,4 @@
-# vf_decup v6.0.0
+# vf_decup 0.5.0
 
 Motor standalone de decupagem **Word-Atomic** para vídeos falados. O áudio é
 extraído uma única vez em 16 kHz e normalizado em memória por loudness
@@ -23,8 +23,8 @@ vf_decup.bat test "C:\Edicao\Meu Video"
    duplo clique em `instalar_vf_decup.bat`, que delega para ele). O script
    instala/valida `uv` e FFmpeg/ffprobe, sincroniza `uv sync --extra align`
    com `torch`, `torchaudio` (MMS-300M) e `transformers`, e confirma
-   `vf_decup --version` + `vf_decup-mcp --check`. Os wrappers antigos de
-   `vf_decup` continuam funcionando.
+   `vf_decup --version` + `vf_decup-mcp --check`. Os entrypoints
+   `vf_decup`, `vf-decup` e `vf-cut` (e respectivos `*-mcp`) são equivalentes.
 
 2. **Preparar cada pasta de edição:** rode
    `vf_decup.bat prepare "C:\Edicao\Meu Video"` (ou
@@ -48,7 +48,7 @@ No Windows, o instalador encerra `vf_decup-mcp.exe`, seta `PYTHONUTF8=1` e
 `PYTHONIOENCODING=utf-8` e grava essas variáveis no `opencode.json`; o
 `setup_local.py` preserva outras configurações existentes.
 
-## Arquitetura Word-Atomic v6.0.0
+## Arquitetura Word-Atomic 0.5.0
 
 1. **Mídia single-pass** (`media.py`): uma única extração FFmpeg 16 kHz PCM16,
    medição/normalização linear em memória por loudness K-weighted ITU-R
@@ -102,12 +102,28 @@ No Windows, o instalador encerra `vf_decup-mcp.exe`, seta `PYTHONUTF8=1` e
    `work_dir`, `_dados/state/*`, `_relatorios/*` e publicação no cache
    compartilhado `_vf_cache/`.
 
-## Tools MCP
+## Protocolo v2 (`decup_*`) e compatibilidade `vf_studio`
+
+O `vf_decup 0.5.0` adiciona o protocolo v2 para integração direta no
+`vf_studio`, preservando 100% das 7 tools `cut_*`, dos 7 subcomandos CLI e
+dos artefatos `vf_core`/Kdenlive:
+
+| Tool | Função |
+| --- | --- |
+| `decup_run` | Fluxo 1-shot `analyze → plano → verify → export`; se houver pendência retorna `ok=true`, `status="needs_review"`, `stage_stopped="plan"`, `review` e `export=null`; erro de análise retorna `ok=false` com `error_code`. |
+| `decup_review` | Leitura completa em uma chamada: clipes com `w0`/`w1`, flags, `editorial_candidates`, `editorial_counts`, palavras opcionais (`include_clean_words=True`) e `read_progress.complete=true` (marca `read_state.json` como 100% lido). |
+| `decup_apply` | Aplica `drop_word_ids`/`keep_word_ids`, `drop_clip_ids`/`keep_clip_ids`, `confirm_*`, `trim_clips`, `discard_ranges`, espaçamento e `crossfade_ms`, devolvendo `protocol_version="2.0"` e `spacing_applied`. |
+
+Entrypoints instalados: `vf_decup`/`vf_decup-mcp` (canônicos),
+`vf-decup`/`vf-decup-mcp` e `vf-cut`/`vf-cut-mcp` (aliases compatíveis).
+O CLI expõe `review`, `apply` e `run` além dos 7 subcomandos legados.
+
+## Tools MCP legadas (`cut_*`)
 
 | Tool | Função |
 | --- | --- |
 | `cut_health` | FFmpeg, ffprobe, NVENC, disco, Silero VAD (`compute_vad_probs_10ms`), `code_mtime` e probe real do MMS-300M (`aligner.probe.ok`/`device_used`). |
-| `cut_analyze` | Pipeline v6.0.0 completo em 1 passada: assets, Whisper batched, MMS-300M, `WordGraph` e relatórios; aceita `sample_only`. |
+| `cut_analyze` | Pipeline 0.5.0 completo em 1 passada: assets, Whisper batched, MMS-300M, `WordGraph`, `aligned_words.json` e relatórios; aceita `sample_only`. |
 | `cut_transcript` | Lista clipes com `start_sec`/`end_sec`, flags, palavras (com `word_id` em `include_words=True`) e `read_progress`; `compact=True` devolve todos os clipes em leitura compacta numa única chamada. |
 | `cut_plan` | Espaçamento por palavra/frase (`word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`), descarte por palavra (`discard_word_ids`, `add_discard_word_ids`, `remove_discard_word_ids`), trims/excisões, gates, `auto_apply_safe_actions`, `verify_audio` e `full_verify`. |
 | `cut_export` | Kdenlive (default) e MP4 `preview`/`final` opt-in via melt; `require_verify=True` bloqueia gates pendentes; aceita `text_corrections`. |
@@ -133,6 +149,10 @@ vf_decup plan ./work --full-verify --verify-audio
 vf_decup plan ./work --update-mode merge --add-discard-clip-id 7
 vf_decup plan ./work --update-mode merge --add-discard-word-id 12
 vf_decup export ./work --output-dir ./exports
+vf_decup review ./work --include-clean-words
+vf_decup apply ./work --drop-word-id 12 --word-gap-ms 40 --sentence-gap-ms 110
+vf_decup apply ./work --keep-word-id 12 --crossfade-ms 12
+vf_decup run video.mp4 ./work --output-dir ./exports --glossary "OpenCode"
 ```
 
 ## Instalação manual e validação
@@ -144,6 +164,7 @@ uv run ruff check src tests
 uv run pytest -m "not real_media" -q
 uv run pytest -m real_media -s
 uv run vf_decup --version
+uv run vf-cut --version
 uv run vf_decup-mcp --check
 ```
 

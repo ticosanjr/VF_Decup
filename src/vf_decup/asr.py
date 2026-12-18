@@ -7,7 +7,7 @@ import inspect
 import re
 import threading
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -311,6 +311,10 @@ def _detect_non_speech_spans(
     vad_probs: np.ndarray,
     rms_db: np.ndarray,
     bin_count: int,
+    *,
+    vad_threshold: float = VAD_THRESHOLD,
+    non_speech_min_sec: float = NON_SPEECH_MIN_DURATION_SEC,
+    non_speech_min_db: float = NON_SPEECH_MIN_PEAK_DB,
 ) -> list[tuple[int, int, float]]:
     if bin_count <= 0:
         return []
@@ -319,9 +323,9 @@ def _detect_non_speech_spans(
         rms = rms_db[:bin_count]
     else:
         rms = np.full(bin_count, -80.0, dtype=np.float64)
-    min_bins = int(round(NON_SPEECH_MIN_DURATION_SEC * 100.0))
+    min_bins = max(1, int(round(non_speech_min_sec * 100.0)))
     spans: list[tuple[int, int, float]] = []
-    low_runs = _find_low_runs(vad < VAD_THRESHOLD)
+    low_runs = _find_low_runs(vad < vad_threshold)
     for run_start, run_end in low_runs:
         run_vad = vad[run_start:run_end]
         finite_vad = run_vad[np.isfinite(run_vad)]
@@ -330,7 +334,7 @@ def _detect_non_speech_spans(
         if float(np.percentile(finite_vad, 90)) >= VAD_LOW_PROB:
             continue
         run_rms = rms[run_start:run_end]
-        loud = np.isfinite(run_rms) & (run_rms >= NON_SPEECH_MIN_PEAK_DB)
+        loud = np.isfinite(run_rms) & (run_rms >= non_speech_min_db)
         if not bool(np.any(loud)):
             continue
         loud_positions = np.flatnonzero(loud)
@@ -458,6 +462,9 @@ def build_macro_chunks(
     rms_db_10ms: np.ndarray,
     *,
     noise_floor_db: float,
+    vad_threshold: float = VAD_THRESHOLD,
+    non_speech_min_sec: float = NON_SPEECH_MIN_DURATION_SEC,
+    non_speech_min_db: float = NON_SPEECH_MIN_PEAK_DB,
 ) -> tuple[list[MacroChunk], list[tuple[int, int, float]]]:
     """Build <=28 s VAD macro-chunks with breath split or safe 0.50 s overlap."""
     del noise_floor_db
@@ -475,9 +482,16 @@ def build_macro_chunks(
     vad = vad[:bin_count]
     total_samples_16k = int(audio.size)
 
-    non_speech_spans = _detect_non_speech_spans(vad, rms, bin_count)
+    non_speech_spans = _detect_non_speech_spans(
+        vad,
+        rms,
+        bin_count,
+        vad_threshold=vad_threshold,
+        non_speech_min_sec=non_speech_min_sec,
+        non_speech_min_db=non_speech_min_db,
+    )
 
-    speech_runs = _find_low_runs(vad >= VAD_THRESHOLD)
+    speech_runs = _find_low_runs(vad >= vad_threshold)
     if not speech_runs:
         return [], non_speech_spans
 
@@ -618,11 +632,19 @@ def deduplicate_overlap_words(
                 continue
             used_right.add(best_right)
             right_mid = _word_midpoint_samples(right_words[best_right])
-            left_distance = left_mid - left_chunk.start_sample_16k * scale
-            right_distance = (
-                right_chunk.end_sample_16k * scale - right_mid
+            left_start_48k = left_chunk.start_sample_16k * scale
+            left_end_48k = left_chunk.end_sample_16k * scale
+            right_start_48k = right_chunk.start_sample_16k * scale
+            right_end_48k = right_chunk.end_sample_16k * scale
+            left_margin = min(
+                left_mid - left_start_48k,
+                left_end_48k - left_mid,
             )
-            if right_distance > left_distance:
+            right_margin = min(
+                right_mid - right_start_48k,
+                right_end_48k - right_mid,
+            )
+            if right_margin > left_margin:
                 alive[index][left_index] = False
             else:
                 alive[index + 1][best_right] = False
@@ -730,6 +752,145 @@ def _supported_transcribe_kwargs(
     }
 
 
+def _transcription_model(
+    model_size: str,
+    *,
+    device: str,
+    compute_type: str,
+    model_factory: Callable[..., Any] | None,
+) -> Any:
+    if model_factory is not None:
+        return _load_model(
+            model_size,
+            device=device,
+            compute_type=compute_type,
+            model_factory=model_factory,
+        )
+    return get_cached_model(
+        model_size,
+        device=device,
+        compute_type=compute_type,
+    )
+
+
+def _has_named_parameter(method: object, name: str) -> bool:
+    try:
+        return name in inspect.signature(method).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+
+
+def _chunks_non_overlapping(chunks: Sequence[MacroChunk]) -> bool:
+    for chunk in chunks:
+        if chunk.overlap_left_samples > 0 or chunk.overlap_right_samples > 0:
+            return False
+    return all(
+        right.start_sample_16k >= left.end_sample_16k
+        for left, right in zip(chunks, chunks[1:], strict=False)
+    )
+
+
+def _consume_transcription(
+    segments: Iterable[object],
+    info: object | None,
+    *,
+    chunk_offset_sec: float,
+    vad_probs_10ms: np.ndarray,
+    total_samples: int,
+) -> tuple[list[RawAsrWord], str | None, float | None]:
+    detected_language: str | None = None
+    language_probability: float | None = None
+    if info is not None:
+        info_language = _get_value(info, "language", None)
+        if info_language:
+            detected_language = str(info_language)
+        probability = _get_value(info, "language_probability", None)
+        if probability is not None:
+            language_probability = _clamp_prob(probability)
+    words: list[RawAsrWord] = []
+    for segment in segments:
+        compression = float(
+            _get_value(segment, "compression_ratio", 0.0) or 0.0
+        )
+        if compression > MAX_COMPRESSION_RATIO:
+            continue
+        raw_words = _segment_words(segment)
+        raw_start = _get_value(segment, "start", None)
+        raw_end = _get_value(segment, "end", None)
+        if (
+            raw_start is None
+            or raw_end is None
+            or (
+                raw_words
+                and float(raw_end or 0.0) <= float(raw_start or 0.0)
+            )
+        ):
+            word_starts = [
+                float(_get_value(word, "start", 0.0) or 0.0)
+                for word in raw_words
+            ]
+            word_ends = [
+                float(
+                    _get_value(word, "end", 0.0)
+                    or _get_value(word, "start", 0.0)
+                    or 0.0
+                )
+                for word in raw_words
+            ]
+            seg_start = min(word_starts) if word_starts else 0.0
+            seg_end = max(word_ends) if word_ends else seg_start
+        else:
+            seg_start = float(raw_start or 0.0)
+            seg_end = float(raw_end or seg_start)
+        duration = max(seg_end - seg_start, 0.0)
+        token_count = _segment_word_count(segment, raw_words)
+        if _impossible_rate(token_count, duration):
+            continue
+        no_speech = _clamp_prob(
+            _get_value(segment, "no_speech_prob", 0.0),
+        )
+        for raw_word in raw_words:
+            text = str(_get_value(raw_word, "word", "") or "").strip()
+            if not text:
+                continue
+            word_start = float(
+                _get_value(raw_word, "start", seg_start) or seg_start
+            )
+            word_end = float(
+                _get_value(raw_word, "end", word_start) or word_start
+            )
+            word_end = max(word_end, word_start)
+            global_start = max(0.0, chunk_offset_sec + word_start)
+            global_end = max(global_start, chunk_offset_sec + word_end)
+            start_sample = int(round(global_start * SAMPLE_RATE))
+            end_sample = int(round(global_end * SAMPLE_RATE))
+            start_sample = max(
+                0,
+                min(start_sample, max(0, total_samples - 1)),
+            )
+            end_sample = max(
+                start_sample + 1,
+                min(end_sample, total_samples),
+            )
+            words.append(
+                RawAsrWord(
+                    text=text,
+                    start_sample=start_sample,
+                    end_sample=end_sample,
+                    probability=_sanitize_probability(
+                        _get_value(raw_word, "probability", None)
+                    ),
+                    no_speech_prob=no_speech,
+                    vad_prob=_mean_vad_prob(
+                        vad_probs_10ms,
+                        global_start,
+                        global_end,
+                    ),
+                )
+            )
+    return words, detected_language, language_probability
+
+
 def _run_transcriber(
     audio_16k: np.ndarray,
     chunks: Sequence[MacroChunk],
@@ -743,7 +904,7 @@ def _run_transcriber(
     device: str,
     compute_type: str,
 ) -> tuple[list[RawAsrWord], str, float]:
-    model = _load_model(
+    model = _transcription_model(
         model_size,
         device=device,
         compute_type=compute_type,
@@ -764,111 +925,92 @@ def _run_transcriber(
     )
     detected_language = language or ""
     language_probability = 0.0
-    for chunk_index, chunk in enumerate(chunks):
-        start_16k = max(0, min(int(chunk.start_sample_16k), audio_16k.size))
-        end_16k = max(start_16k, min(int(chunk.end_sample_16k), audio_16k.size))
-        if end_16k <= start_16k:
-            continue
-        chunk_audio = np.asarray(
-            audio_16k[start_16k:end_16k],
-            dtype=np.float32,
-        )
-        chunk_offset_sec = start_16k / ASR_SAMPLE_RATE
-        chunk_words: list[RawAsrWord] = []
+    if (
+        use_pipeline
+        and _has_named_parameter(transcriber.transcribe, "clip_timestamps")
+        and _chunks_non_overlapping(chunks)
+    ):
+        clip_timestamps = [
+            {
+                "start": chunk.start_sample_16k / ASR_SAMPLE_RATE,
+                "end": chunk.end_sample_16k / ASR_SAMPLE_RATE,
+            }
+            for chunk in chunks
+        ]
         candidates: dict[str, object] = {
             "language": language or None,
             "word_timestamps": True,
             "condition_on_previous_text": False,
             "hotwords": hotwords,
+            "batch_size": batch_size,
+            "clip_timestamps": clip_timestamps,
+            "vad_filter": False,
         }
-        if initial_prompt and chunk_index == 0:
+        if initial_prompt:
             candidates["initial_prompt"] = initial_prompt
-        if use_pipeline:
-            candidates["batch_size"] = batch_size
         kwargs = _supported_transcribe_kwargs(transcriber.transcribe, candidates)
-        segments, info = transcriber.transcribe(chunk_audio, **kwargs)
-        if info is not None:
-            info_language = _get_value(info, "language", None)
-            if info_language:
-                detected_language = str(info_language)
-            probability = _get_value(info, "language_probability", None)
-            if probability is not None:
-                language_probability = _clamp_prob(probability)
-        for segment in segments:
-            compression = float(
-                _get_value(segment, "compression_ratio", 0.0) or 0.0
+        segments, info = transcriber.transcribe(audio_16k, **kwargs)
+        words, chunk_language, chunk_probability = _consume_transcription(
+            segments,
+            info,
+            chunk_offset_sec=0.0,
+            vad_probs_10ms=vad_probs_10ms,
+            total_samples=total_samples,
+        )
+        if chunk_language:
+            detected_language = chunk_language
+        if chunk_probability is not None:
+            language_probability = chunk_probability
+        chunk_results.append(
+            (
+                MacroChunk(
+                    start_sample_16k=0,
+                    end_sample_16k=int(audio_16k.size),
+                ),
+                words,
             )
-            if compression > MAX_COMPRESSION_RATIO:
-                continue
-            raw_words = _segment_words(segment)
-            raw_start = _get_value(segment, "start", None)
-            raw_end = _get_value(segment, "end", None)
-            if (
-                raw_start is None
-                or raw_end is None
-                or (
-                    raw_words
-                    and float(raw_end or 0.0) <= float(raw_start or 0.0)
-                )
-            ):
-                word_starts = [
-                    float(_get_value(word, "start", 0.0) or 0.0)
-                    for word in raw_words
-                ]
-                word_ends = [
-                    float(
-                        _get_value(word, "end", 0.0)
-                        or _get_value(word, "start", 0.0)
-                        or 0.0
-                    )
-                    for word in raw_words
-                ]
-                seg_start = min(word_starts) if word_starts else 0.0
-                seg_end = max(word_ends) if word_ends else seg_start
-            else:
-                seg_start = float(raw_start or 0.0)
-                seg_end = float(raw_end or seg_start)
-            duration = max(seg_end - seg_start, 0.0)
-            token_count = _segment_word_count(segment, raw_words)
-            if _impossible_rate(token_count, duration):
-                continue
-            no_speech = _clamp_prob(
-                _get_value(segment, "no_speech_prob", 0.0),
+        )
+    else:
+        for chunk_index, chunk in enumerate(chunks):
+            start_16k = max(0, min(int(chunk.start_sample_16k), audio_16k.size))
+            end_16k = max(
+                start_16k,
+                min(int(chunk.end_sample_16k), audio_16k.size),
             )
-            for raw_word in raw_words:
-                text = str(_get_value(raw_word, "word", "") or "").strip()
-                if not text:
-                    continue
-                word_start = float(
-                    _get_value(raw_word, "start", seg_start) or seg_start
+            if end_16k <= start_16k:
+                continue
+            chunk_audio = np.asarray(
+                audio_16k[start_16k:end_16k],
+                dtype=np.float32,
+            )
+            chunk_offset_sec = start_16k / ASR_SAMPLE_RATE
+            candidates = {
+                "language": language or None,
+                "word_timestamps": True,
+                "condition_on_previous_text": False,
+                "hotwords": hotwords,
+                "vad_filter": False,
+            }
+            if initial_prompt and chunk_index == 0:
+                candidates["initial_prompt"] = initial_prompt
+            if use_pipeline:
+                candidates["batch_size"] = batch_size
+            kwargs = _supported_transcribe_kwargs(transcriber.transcribe, candidates)
+            segments, info = transcriber.transcribe(chunk_audio, **kwargs)
+            chunk_words, chunk_language, chunk_probability = (
+                _consume_transcription(
+                    segments,
+                    info,
+                    chunk_offset_sec=chunk_offset_sec,
+                    vad_probs_10ms=vad_probs_10ms,
+                    total_samples=total_samples,
                 )
-                word_end = float(
-                    _get_value(raw_word, "end", word_start) or word_start
-                )
-                word_end = max(word_end, word_start)
-                global_start = max(0.0, chunk_offset_sec + word_start)
-                global_end = max(global_start, chunk_offset_sec + word_end)
-                start_sample = int(round(global_start * SAMPLE_RATE))
-                end_sample = int(round(global_end * SAMPLE_RATE))
-                start_sample = max(0, min(start_sample, max(0, total_samples - 1)))
-                end_sample = max(start_sample + 1, min(end_sample, total_samples))
-                chunk_words.append(
-                    RawAsrWord(
-                        text=text,
-                        start_sample=start_sample,
-                        end_sample=end_sample,
-                        probability=_sanitize_probability(
-                            _get_value(raw_word, "probability", None)
-                        ),
-                        no_speech_prob=no_speech,
-                        vad_prob=_mean_vad_prob(
-                            vad_probs_10ms,
-                            global_start,
-                            global_end,
-                        ),
-                    )
-                )
-        chunk_results.append((chunk, chunk_words))
+            )
+            if chunk_language:
+                detected_language = chunk_language
+            if chunk_probability is not None:
+                language_probability = chunk_probability
+            chunk_results.append((chunk, chunk_words))
     words = deduplicate_overlap_words(chunk_results)
     return words, detected_language, language_probability
 
@@ -884,6 +1026,9 @@ def transcribe_audio_batched(
     initial_prompt: str = "",
     vad_probs_fn: Callable[[np.ndarray], object] | None = None,
     model_factory: Callable[..., Any] | None = None,
+    vad_threshold: float = VAD_THRESHOLD,
+    non_speech_min_sec: float = NON_SPEECH_MIN_DURATION_SEC,
+    non_speech_min_db: float = NON_SPEECH_MIN_PEAK_DB,
 ) -> AsrTranscriptionResult:
     """Transcribe VAD macro-chunks with Whisper batched on GPU when possible."""
     audio = np.asarray(audio_16k, dtype=np.float32)
@@ -898,6 +1043,9 @@ def transcribe_audio_batched(
         vad_probs,
         rms,
         noise_floor_db=noise_floor_db,
+        vad_threshold=vad_threshold,
+        non_speech_min_sec=non_speech_min_sec,
+        non_speech_min_db=non_speech_min_db,
     )
     requested_device = "cuda" if detect_cuda_available() else "cpu"
     requested_compute = "float16" if requested_device == "cuda" else "int8"
@@ -1076,7 +1224,7 @@ def sample_audio_for_glossary(
     compute_type = "float16" if requested_device == "cuda" else "int8"
 
     def attempt(device: str, selected_compute: str) -> str:
-        model = _load_model(
+        model = _transcription_model(
             model_size,
             device=device,
             compute_type=selected_compute,

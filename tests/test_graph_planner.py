@@ -191,6 +191,29 @@ def _grouped_graph(
     return media, graph, work
 
 
+def _write_graph_work(
+    tmp_path: Path,
+    media: models.MediaInfo,
+    graph: models.WordGraph,
+    *,
+    rms_value: float = -60.0,
+) -> Path:
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "media.json").write_text(media.model_dump_json(), encoding="utf-8")
+    (work / "word_graph.json").write_text(
+        graph.model_dump_json(),
+        encoding="utf-8",
+    )
+    bins = max(1, graph.duration_samples // 480)
+    np.save(
+        work / "rms_10ms.npy",
+        np.full(bins, rms_value, dtype=np.float64),
+    )
+    np.save(work / "hf_rms_10ms.npy", np.full(bins, -80.0, dtype=np.float64))
+    return work
+
+
 def _shift_for(plan: models.CutPlan, sample: int) -> int:
     for segment in plan.segments:
         if (
@@ -475,6 +498,167 @@ def test_graph_detects_fuzzy_mid_sentence_retake_and_preserves_numbers(
         )
         assert all("RETAKE_CANDIDATE" not in word.flags for word in built.words)
         assert all("RETAKE_CANDIDATE" not in clip.flags for clip in built.clips)
+
+
+def test_graph_preserves_phonetic_and_uses_expanded_acoustic_bounds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _media(tmp_path)
+
+    def fake_expand(
+        words: list[models.WordNode],
+        *_args: object,
+        **_kwargs: object,
+    ) -> list[models.WordNode]:
+        return [
+            word.model_copy(
+                update={
+                    "acoustic_start_sample": 4320,
+                    "acoustic_end_sample": 10560,
+                }
+            )
+            for word in words
+        ]
+
+    monkeypatch.setattr(graph_module, "expand_word_acoustic_bounds", fake_expand)
+    built = graph_module.build_word_graph(
+        [_node(0, "alfa", 4800, 9600)],
+        [],
+        np.full(500, -60.0, dtype=np.float64),
+        np.full(500, -80.0, dtype=np.float64),
+        media_samples=media.duration_samples,
+    )
+    word = built.words[0]
+    assert word.phonetic_start_sample == 4800
+    assert word.phonetic_end_sample == 9600
+    assert word.acoustic_start_sample == 4320
+    assert word.acoustic_end_sample == 10560
+    speech = [clip for clip in built.clips if clip.kind == "speech"][0]
+    assert speech.start_sample == 4320
+    assert speech.end_sample == 10560
+
+
+def test_graph_cliche_hallucination_requires_short_clip_context(tmp_path: Path) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -60.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    phrase = [
+        _node(index, token, index * 4800, (index + 1) * 4800)
+        for index, token in enumerate("eu vou fazer um teste agora".split())
+    ]
+    phrase_built = graph_module.build_word_graph(
+        phrase,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    assert all("HALLUCINATION" not in word.flags for word in phrase_built.words)
+    thanks = [
+        _node(index, token, index * 4800, (index + 1) * 4800)
+        for index, token in enumerate("muito obrigado por tudo hoje gente".split())
+    ]
+    thanks_built = graph_module.build_word_graph(
+        thanks,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    assert all("HALLUCINATION" not in word.flags for word in thanks_built.words)
+
+    isolated = [
+        _node(0, "alfa", 0, 4800),
+        _node(1, "teste", 52800, 57600),
+        _node(2, "beta", 105600, 110400),
+    ]
+    isolated_built = graph_module.build_word_graph(
+        isolated,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    assert "HALLUCINATION" in isolated_built.words[1].flags
+    assert "HALLUCINATION" not in isolated_built.words[0].flags
+    assert "HALLUCINATION" not in isolated_built.words[2].flags
+
+
+def test_graph_cross_clip_retake_only_marks_retake_candidate(tmp_path: Path) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -60.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    first_tokens = "vamos fazer isso agora".split()
+    second_tokens = "vamos fazer isso de novo".split()
+    specs: list[tuple[str, int, int]] = []
+    for index, token in enumerate(first_tokens):
+        start = index * 4800
+        specs.append((token, start, start + 4800))
+    second_base = 48000
+    for index, token in enumerate(second_tokens):
+        start = second_base + index * 4800
+        specs.append((token, start, start + 4800))
+    words = [
+        _node(index, token, start, end)
+        for index, (token, start, end) in enumerate(specs)
+    ]
+    built = graph_module.build_word_graph(
+        words,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    speech_clips = [clip for clip in built.clips if clip.kind == "speech"]
+    assert len(speech_clips) >= 2
+    assert any("RETAKE_CANDIDATE" in word.flags for word in built.words)
+    assert all("INTERNAL_RESTART" not in word.flags for word in built.words)
+    assert all("INTERNAL_RESTART" not in clip.flags for clip in speech_clips)
+    assert any(clip.retake_group is not None for clip in speech_clips)
+
+
+def test_graph_enumeration_context_and_content_prefix_guard(tmp_path: Path) -> None:
+    assert graph_module._is_enumeration_pair(
+        ["nao", "tem", "mp4"],
+        ["nao", "tem", "arquivo", "de", "audio"],
+    )
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -60.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    enum_words = []
+    for index, token in enumerate(["não", "tem", "MP4"]):
+        start = index * 4800
+        enum_words.append(_node(index, token, start, start + 4800))
+    for offset, token in enumerate(["não", "tem", "arquivo", "de", "áudio"]):
+        start = 38400 + offset * 4800
+        enum_words.append(
+            _node(3 + offset, token, start, start + 4800)
+        )
+    enum_built = graph_module.build_word_graph(
+        enum_words,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    assert all("RETAKE_CANDIDATE" not in word.flags for word in enum_built.words)
+    assert all("INTERNAL_RESTART" not in word.flags for word in enum_built.words)
+
+    stopword_words = [
+        _node(index, token, index * 4800, (index + 1) * 4800)
+        for index, token in enumerate(
+            "de que isso agora de que isso depois".split()
+        )
+    ]
+    stopword_built = graph_module.build_word_graph(
+        stopword_words,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    assert all("RETAKE_CANDIDATE" not in word.flags for word in stopword_built.words)
 
 
 def test_planner_word_and_sentence_spacing_and_no_jump_cut(
@@ -890,6 +1074,98 @@ def test_planner_merge_preserves_previous_discards_and_trims(
     assert "quatro" not in merged_words
 
 
+def test_planner_word_gap_precision_without_double_edge_guard(
+    tmp_path: Path,
+) -> None:
+    _media_info, _graph, work = _single_word_graph(
+        tmp_path,
+        [("alfa", 0, 48000), ("beta", 96000, 144000)],
+        separate_clips=True,
+    )
+    plan = planner.build_cut_plan(
+        work,
+        word_gap_ms=40,
+        sentence_gap_ms=110,
+        min_cut_silence_ms=180,
+        edge_guard_ms=15,
+        inspect_long_gaps=False,
+    )
+    gap_ms = _edited_gap_ms(plan, 48000, 96000)
+    assert 30.0 <= gap_ms <= 50.0
+    assert gap_ms < 70.0
+
+
+def test_planner_merge_does_not_treat_auto_hallucination_as_manual_drop(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    normal = _node(0, "alfa", 0, 9600, clip_id=0, index_in_clip=0)
+    hallucination_words = [
+        _node(
+            index + 1,
+            token,
+            48000 + index * 9600,
+            48000 + index * 9600 + 4800,
+            clip_id=1,
+            index_in_clip=index,
+            flags=["HALLUCINATION"],
+        )
+        for index, token in enumerate(["teste", "alfa", "beta", "gama"])
+    ]
+    graph = models.WordGraph(
+        duration_samples=models.seconds_to_samples(media.duration_sec),
+        words=[normal, *hallucination_words],
+        clips=[
+            _clip(0, [normal]),
+            _clip(1, hallucination_words, flags=["HALLUCINATION"]),
+        ],
+    )
+    work = _write_graph_work(tmp_path, media, graph)
+    first = planner.build_cut_plan(
+        work,
+        auto_drop_hallucinations=True,
+        inspect_long_gaps=False,
+    )
+    assert first.dropped_clip_ids == [1]
+    assert first.destructive_drop_warnings == []
+
+    merged = planner.build_cut_plan(
+        work,
+        update_mode="merge",
+        auto_drop_hallucinations=True,
+        inspect_long_gaps=False,
+    )
+    assert merged.version == "0.5"
+    assert merged.dropped_clip_ids == [1]
+    assert merged.destructive_drop_warnings == []
+    assert merged.stats.auto_dropped_hallucinations == 1
+
+
+def test_planner_merge_accepts_legacy_6_0_plan_and_rewrites_0_5(
+    tmp_path: Path,
+) -> None:
+    _media_info, _graph, work = _single_word_graph(
+        tmp_path,
+        [("alfa", 0, 48000), ("beta", 67200, 115200)],
+        separate_clips=True,
+    )
+    first = planner.build_cut_plan(work, inspect_long_gaps=False)
+    assert first.version == "0.5"
+    plan_path = work / "cut_plan.json"
+    payload = json.loads(plan_path.read_text(encoding="utf-8"))
+    payload["version"] = "6.0"
+    plan_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    merged = planner.build_cut_plan(
+        work,
+        update_mode="merge",
+        inspect_long_gaps=False,
+    )
+    assert merged.version == "0.5"
+    stored = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert stored["version"] == "0.5"
+
+
 def test_planner_destructive_drop_warning_and_confirmation(
     tmp_path: Path,
 ) -> None:
@@ -1088,7 +1364,7 @@ def test_reports_build_vf_core_bridge_and_write_all_artifacts(
         assert path.stat().st_size > 0
     assert models.CutPlan.model_validate_json(
         (work / "cut_plan.json").read_text(encoding="utf-8")
-    ).version == "6.0"
+    ).version == "0.5"
     EditedTranscript.model_validate_json(
         (work / "edited_transcript.json").read_text(encoding="utf-8")
     )

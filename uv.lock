@@ -3060,8 +3060,8 @@ dev = [
 ]
 
 [[package]]
-name = "vf_decup"
-version = "6.0.0"
+name = "vf-decup"
+version = "0.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "av" },

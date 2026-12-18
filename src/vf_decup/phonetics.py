@@ -170,14 +170,29 @@ _ACRONYMS = {
     "WAV": "dabliu a ve",
 }
 
-_MONEY_BRL_RE = re.compile(r"R\$\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
-_MONEY_EUR_RE = re.compile(r"€\s*(\d+(?:\.\d+)?)")
-_MONEY_USD_RE = re.compile(r"\$\s*(\d+(?:\.\d+)?)")
-_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_AMOUNT_PATTERN = (
+    r"(?:\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+,\d+|\d+\.\d+|\d+)"
+)
+_MONEY_BRL_RE = re.compile(rf"R\$\s*({_AMOUNT_PATTERN})", re.IGNORECASE)
+_MONEY_EUR_RE = re.compile(rf"€\s*({_AMOUNT_PATTERN})")
+_MONEY_USD_RE = re.compile(rf"\$\s*({_AMOUNT_PATTERN})")
+_PERCENT_RE = re.compile(rf"({_AMOUNT_PATTERN})\s*%")
 _VERSION_RE = re.compile(r"\b[vV](\d+(?:\.\d+)+)\b")
+_THOUSANDS_RE = re.compile(r"\b\d{1,3}(?:\.\d{3})+\b")
+_COMMA_DECIMAL_RE = re.compile(r"(?<![\w.,])(\d+),(\d+)(?![\w.,])")
 _DECIMAL_RE = re.compile(r"(?<![\w.])(\d+\.\d+)(?![\w.])")
 _ACRONYM_RE = re.compile(r"\b[A-Z]{2,}[0-9]*\b")
 _TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ]+(?:'[A-Za-zÀ-ÿ]+)*|[0-9]+")
+_PERCENT_LABELS = {
+    "pt": "por cento",
+    "en": "percent",
+    "it": "per cento",
+}
+_CURRENCY_LABELS = {
+    "brl": {"pt": "reais", "en": "reais", "it": "reais"},
+    "eur": {"pt": "euros", "en": "euros", "it": "euro"},
+    "usd": {"pt": "dolares", "en": "dollars", "it": "dollari"},
+}
 
 
 def _below_1000_pt(value: int) -> str:
@@ -293,38 +308,73 @@ def _integer_words(raw: str, language: str) -> str:
     return _number_words(int(digits), code)
 
 
-def _decimal_words(raw: str, language: str) -> str:
+def _decimal_parts_words(
+    whole_raw: str,
+    fraction_raw: str,
+    language: str,
+    *,
+    comma: bool = False,
+) -> str:
     code = _language_code(language)
-    whole, fraction = raw.split(".", 1)
-    whole_words = _integer_words(whole, code)
+    whole_words = _integer_words(whole_raw, code)
     fraction_words = " ".join(
-        _single_digit_word(character, code) for character in fraction
+        _single_digit_word(character, code) for character in fraction_raw
     )
-    separator = {"pt": "ponto", "en": "point", "it": "punto"}[code]
+    if code == "en":
+        separator = "point"
+    elif comma:
+        separator = "virgula"
+    else:
+        separator = "ponto" if code == "pt" else "punto"
     return f"{whole_words} {separator} {fraction_words}"
 
 
-def _number_phrase(raw: str, language: str) -> str:
-    if "." in raw:
-        return _decimal_words(raw, language)
-    return _integer_words(raw, language)
+def _decimal_words(raw: str, language: str) -> str:
+    whole, fraction = raw.split(".", 1)
+    return _decimal_parts_words(whole, fraction, language)
+
+
+def _amount_words(raw: str, language: str) -> str:
+    code = _language_code(language)
+    text = raw.strip()
+    if "," in text:
+        whole_raw, fraction = text.split(",", 1)
+        if code in {"pt", "it"} and re.fullmatch(
+            r"\d{1,3}(?:\.\d{3})+", whole_raw
+        ):
+            whole_raw = whole_raw.replace(".", "")
+        return _decimal_parts_words(whole_raw, fraction, code, comma=True)
+    if code in {"pt", "it"} and re.fullmatch(
+        r"\d{1,3}(?:\.\d{3})+", text
+    ):
+        return _integer_words(text.replace(".", ""), code)
+    if "." in text:
+        whole_raw, fraction = text.split(".", 1)
+        return _decimal_parts_words(whole_raw, fraction, code)
+    return _integer_words(text, code)
 
 
 def _replace_currency(text: str, language: str) -> str:
+    code = _language_code(language)
     replacements = (
-        (_MONEY_BRL_RE, "reais"),
-        (_MONEY_EUR_RE, "euros"),
-        (_MONEY_USD_RE, "dolares"),
+        (_MONEY_BRL_RE, "brl"),
+        (_MONEY_EUR_RE, "eur"),
+        (_MONEY_USD_RE, "usd"),
     )
-    for pattern, label in replacements:
+    for pattern, kind in replacements:
+        label = _CURRENCY_LABELS[kind][code]
+
         def replace(match: re.Match[str], suffix: str = label) -> str:
-            return f"{_number_phrase(match.group(1), language)} {suffix}"
+            return f"{_amount_words(match.group(1), code)} {suffix}"
 
         text = pattern.sub(replace, text)
     return text
 
 
-def _replace_acronyms(text: str) -> str:
+def _replace_acronyms(text: str, language: str) -> str:
+    if _language_code(language) != "pt":
+        return text
+
     def expand(match: re.Match[str]) -> str:
         token = match.group(0)
         mapped = _ACRONYMS.get(token)
@@ -346,9 +396,10 @@ def _replace_acronyms(text: str) -> str:
 def normalize_word_for_mms(text: str, language: str = "pt") -> str:
     """Normalize technical text into MMS_FA's lowercase ASCII phonetic words.
 
-    Expands numbers (0..9999), decimals, versions, percentages, currencies and
-    technical acronyms, folds diacritics and keeps only ``[a-z']`` words
-    separated by single spaces. Pure punctuation returns an empty string.
+    Expands numbers (0..9999), decimal and thousand separators, versions,
+    percentages, currencies and technical acronyms, folds diacritics and keeps
+    only ``[a-z']`` words separated by single spaces. Pure punctuation returns
+    an empty string.
     """
     code = _language_code(language)
     raw = str(text or "").replace("’", "'").replace("‘", "'")
@@ -357,18 +408,34 @@ def normalize_word_for_mms(text: str, language: str = "pt") -> str:
 
     raw = _replace_currency(raw, code)
     raw = _PERCENT_RE.sub(
-        lambda match: f"{_number_phrase(match.group(1), code)} por cento",
+        lambda match: (
+            f"{_amount_words(match.group(1), code)} {_PERCENT_LABELS[code]}"
+        ),
         raw,
     )
     raw = _VERSION_RE.sub(
         lambda match: f"ve {_decimal_words(match.group(1), code)}",
         raw,
     )
+    if code in {"pt", "it"}:
+        raw = _THOUSANDS_RE.sub(
+            lambda match: match.group(0).replace(".", ""),
+            raw,
+        )
+    raw = _COMMA_DECIMAL_RE.sub(
+        lambda match: _decimal_parts_words(
+            match.group(1),
+            match.group(2),
+            code,
+            comma=True,
+        ),
+        raw,
+    )
     raw = _DECIMAL_RE.sub(
         lambda match: _decimal_words(match.group(1), code),
         raw,
     )
-    raw = _replace_acronyms(raw)
+    raw = _replace_acronyms(raw, code)
 
     words: list[str] = []
     for token in _TOKEN_RE.findall(raw):

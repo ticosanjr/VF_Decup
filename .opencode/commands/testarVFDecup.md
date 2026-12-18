@@ -1,12 +1,16 @@
 ---
-description: Teste completo do vf_decup v6.0.0 (Word-Atomic) na pasta atual
+description: Teste completo do vf_decup 0.5.0 (Word-Atomic) na pasta atual
 ---
 
-# /testarVFDecup — teste completo do vf_decup v6.0.0
+# /testarVFDecup — teste completo do vf_decup 0.5.0
 
-Execute um teste ponta a ponta do motor `vf_decup` v6.0.0 usando o MCP
+Execute um teste ponta a ponta do motor `vf_decup` 0.5.0 usando o MCP
 `vf_decup` registrado nesta pasta. Trabalhe dentro da pasta atual e
 mostre um relatório PASS/FAIL claro ao final.
+
+O protocolo v2 (`decup_run`, `decup_review`, `decup_apply`) está disponível
+com compatibilidade total com as tools `cut_*`, CLI e artefatos `vf_core`
+para integração no `vf_studio`; o fluxo abaixo valida o protocolo clássico.
 
 1. **Mídia de teste**: procure um vídeo/áudio na pasta atual ou em
    subpastas (`*.mp4`, `*.mkv`, `*.mov`, `*.webm`, `*.wav`, `*.mp3`,
@@ -23,9 +27,11 @@ mostre um relatório PASS/FAIL claro ao final.
    e repita com `glossary=[...]`. Confirme `reused_from_shared_cache`,
    `clip_count`, `speech_clip_count`, `non_speech_clip_count` e
    `editorial_counts`.
-4. **Transcript**: rode `cut_transcript(work_dir, offset=0, limit=40,
-   overlap=5)` e leia 100% dos blocos até `next_offset == null` e
-   `read_progress.complete == true`. Resuma as flags encontradas.
+4. **Transcript**: rode `cut_transcript(work_dir, compact=True)` e leia 100%
+   dos blocos até `next_offset == null` e `read_progress.complete == true`
+   (ou use `cut_transcript(offset=0, limit=40, overlap=5)`). Resuma as
+   flags encontradas; cada clipe traz `w0`/`w1` e clipes flagrados trazem
+   `word_ids_text`.
 5. **Locate phrase**: rode `cut_locate_phrase` com uma palavra/frase do
    transcript e confirme `count >= 1` (ou reporte ausência sem falhar o
    teste se a mídia não tiver fala).
